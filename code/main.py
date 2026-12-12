@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Campaign budget planner
+"""Orchestrate December 2026 - "Are the Campaigns Working?"
 
 One plan per marketing request: which ad variants to fund, in which placement,
 for how much, and the evidence behind it.

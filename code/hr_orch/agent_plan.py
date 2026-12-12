@@ -32,44 +32,36 @@ from .agent import (MAX_OBSERVATION_CHARS, AgentResult, _action_from_reply,
 from .agent_tools import EvidenceTools
 
 
-PLAN_SYSTEM_PROMPT = """You are the planning agent for a marketing agency.
+PLAN_SYSTEM_PROMPT = """You are the planning agent for a marketing agency. You decide the
+campaign path: which ads to fund, in which placement, how the budget splits, or whether to
+hold it. Python holds the client's rules; it does not choose for you.
 
-You own the campaign path: which ads to fund, in which placement, how the
-budget splits, or whether to hold the money and test first. Python holds the
-client's rules, not the decision.
+One JSON object per turn, nothing else.
 
-Reply with ONE JSON object per turn, nothing else.
-
-To inspect evidence:
-{"action": "tool", "tool": "<tool name>", "args": {...}, "why": "why this evidence matters"}
-
-To see the ranked default the rules would produce (optional, useful as a baseline):
-{"action": "tool", "tool": "allocate", "args": {"why": "..."}}
-
-To commit the split you recommend:
+{"action": "tool", "tool": "overview", "args": {"why": "..."}}
+    the brief, the eligible candidates at the cutoff with their protected-metric verdicts,
+    and the ranked default the rules would produce
+{"action": "tool", "tool": "creative", "args": {"ad": "<ad id>"}, "why": "..."}
+    optional: inspect a creative when it could change your choice
 {"action": "tool", "tool": "propose_plan",
- "args": {"plan_json": "[{\"ad\": \"<ad id>\", \"scope\": \"<scope id>\", \"amount_usd\": 0.0}]",
+ "args": {"plan_json": "[{\\"ad\\": \\"<ad>\\", \\"scope\\": \\"<scope>\\", \\"amount_usd\\": 0.0}]",
           "why": "what you saw that led to this split"}}
+    the split you recommend; it returns what is legal and why the rest is not
+{"action": "finish", "plan": [{"ad": "<ad>", "scope": "<scope>", "amount_usd": 0.0}],
+ "unallocated_usd": 0.0, "path": "follow the default | split differently | hold and test",
+ "focus_ad": "<ad>", "element": "<creative element>", "proposed_change": "<one sentence>",
+ "justification": "<two sentences>", "risk": "<one line or empty>"}
 
-To finish:
-{"action": "finish", "plan": [{"ad": "<ad id>", "scope": "<scope id>", "amount_usd": 0.0}],
- "unallocated_usd": 0.0, "path": "<one of: follow the ranked default, split across several, hold and test>",
- "focus_ad": "<ad id>", "element": "<creative element>",
- "proposed_change": "<one sentence>", "justification": "<two sentences>", "risk": "<one line or empty>"}
-
-How to decide the path:
-- Read the request, then look at the evidence that could change it: the brief, the
-  candidates at the cutoff, the protected metric, the creative you are paying for.
-- You may spread the budget over several candidates, concentrate it on one, or hold
-  it. propose_plan tells you which of your rows are legal and why the others are not;
-  it never invents a split for you.
-- You may drop a candidate only if you inspected it and can say why the client would
-  not fund it today. You cannot add a candidate, raise a limit, move a cutoff, or
-  fund a row the validator rejected.
-- Your finished plan must match your last accepted propose_plan result exactly. If it
-  does not, you get one chance to correct it; after that the deterministic plan is
-  used and the run is marked as a fallback.
-- Only cite numbers that appear in the evidence or in a tool result.
+Rules: call overview first. If the request states a contribution per order, call
+propose_terms with what you read before you propose a plan, naming the source of each
+claim: kind "contribution" with the limit id, kind "unit_value" with the value the request
+states for that ad, or kind "measurement" with the report id and the note you rely on.
+Every claim is checked against its own source. Then propose_plan. If propose_plan accepts your split and you
+included path, focus_ad, element, proposed_change and justification in that same call, the run
+is complete and you do not need a separate finish. Otherwise finish with exactly what it accepted. You
+may inspect one creative in between. You cannot add a candidate, raise a limit, move a cutoff or
+change an amount; propose_plan applies the rules. An ad whose evidence you have not seen cannot
+be funded. Cite only numbers that appear in a tool result. Two sentences for the justification.
 """
 
 
@@ -80,20 +72,68 @@ class PlanTools(EvidenceTools):
         super().__init__(dataset, case, vision=vision)
         self.reference_plan = None      # the ranked default, for comparison only
         self.accepted_plan = None       # the last split the validator accepted
+        self.accepted_finish = None     # a proposal that also carried the notes
+        self.verified_terms = []        # terms the model read and code checked
         self.plan_calls = []            # every propose_plan call, with its verdict
 
     def menu(self):
-        return super().menu() + [
+        return [{"name": "overview",
+                 "args": {"why": "why you are starting here"},
+                 "description": "The brief, the eligible candidates at the cutoff and the ranked default, in one call."}] \
+            + super().menu() + [
             {"name": "allocate",
              "args": {"why": "why you want to see the ranked default"},
              "description": "Show the ranked default split the client's rules would produce."},
+            {"name": "measurement_notes",
+             "args": {"ad": "ad id, or empty for the whole case"},
+             "description": "Read the client's measurement notes: each outcome report's "
+                            "measurement_definition, with the report id as its source."},
+            {"name": "propose_terms",
+             "args": {"terms_json": "JSON array of {ad, contribution_per_order, source_id} you read",
+                      "why": "where you read these terms"},
+             "description": "State the contribution terms you read from the request and its limits; "
+                            "each is checked against the text and its source row before use."},
+            {"name": "terms",
+             "args": {"why": "why the stated terms matter here"},
+             "description": "The signed contribution per order, the projection rule and the "
+                            "projected net value per booking, with the limit id that states each term."},
             {"name": "propose_plan",
              "args": {"plan_json": "JSON array string of {ad, scope, amount_usd} rows you recommend",
-                      "why": "what you saw that led to this split"},
+                      "why": "what you saw that led to this split",
+                      "path": "follow the default, split differently, or hold and test",
+                      "focus_ad": "ad id for the creative note",
+                      "element": "creative element to change or keep",
+                      "proposed_change": "one sentence",
+                      "justification": "two sentences citing numbers from a tool result",
+                      "risk": "one line or empty"},
              "description": "Validate the split you recommend and return what is legal."},
         ]
 
     # ------------------------------------------------------------- planning
+    def _tool_overview(self, why=""):
+        brief = self.dataset.brief(self.case["campaign_id"])
+        self._sources.append(self.case["case_id"])
+        candidates = self._tool_candidates()
+        default = self._tool_allocate()
+        return {
+            "campaign": self.case["campaign_id"],
+            "as_of": self.as_of,
+            "budget_usd": self.case.get("budget_usd"),
+            "objective": self.case.get("objective"),
+            "protected_metric": {
+                "metric": self.case.get("secondary_metric"),
+                "operator": self.case.get("secondary_operator"),
+                "limit_pct": self.case.get("secondary_limit_pct"),
+            },
+            "question": (self.case.get("question") or "")[:400],
+            "brief": brief[:400],
+            "candidates": ([c for c in candidates["candidates"] if c.get("fundable")]
+                           or candidates["candidates"])[:6],
+            "ranked_default": default["ranked_default"],
+            "unallocated_if_default": default["unallocated_usd"],
+            "note": "The ranked default is what the rules would do, not your plan.",
+        }
+
     def _tool_allocate(self, why=""):
         candidates = allocate_mod.build_candidates(self.dataset, self.case, self.as_of)
         allocations, unallocated = allocate_mod.allocate(self.case, candidates)
@@ -109,7 +149,211 @@ class PlanTools(EvidenceTools):
             "note": "This is the rules' default, not your plan. Recommend your own split.",
         }
 
-    def _tool_propose_plan(self, plan=None, plan_json=None, why=""):
+    def _tool_measurement_notes(self, ad=""):
+        """Read the measurement notes. Reading is not verifying; propose_terms checks claims."""
+        out = []
+        for scope in self._scopes:
+            for delivery in self.dataset.deliveries_by_scope.get(scope["scope_id"], []):
+                if ad and delivery["ad_id"] != ad:
+                    continue
+                for report in self.dataset.outcomes_by_delivery.get(delivery["delivery_id"], []):
+                    if (report.get("reported_on") or "") > self.as_of:
+                        continue
+                    if report.get("event") != self.case.get("success_event"):
+                        continue
+                    self._sources.append(report["report_id"])
+                    out.append({"report_id": report["report_id"],
+                                "ad": delivery["ad_id"],
+                                "scope": scope["scope_id"],
+                                "measurement_definition": report.get("measurement_definition"),
+                                "count": report.get("count"),
+                                "reported_on": report.get("reported_on")})
+        return {"success_event": self.case.get("success_event"),
+                "notes": out[:12],
+                "count": len(out),
+                "note": "Read these, then state the terms you rely on with propose_terms."}
+
+    def _truth_terms(self):
+        """The deterministic reading: {(ad, limit_id): term} for rows in force at the cutoff."""
+        from . import terms as terms_mod
+        truth = {}
+        for cand in allocate_mod.build_candidates(self.dataset, self.case, self.as_of):
+            term = terms_mod.terms_for_candidate(cand)
+            if term is not None:
+                truth[(cand.ad_id, term["limit_id"])] = term
+        return truth
+
+    def _tool_propose_terms(self, terms_json=None, why=""):
+        """The model reads the terms; code checks every claim against the text.
+
+        A claim is accepted only when it names a limit row that is in force at the
+        cutoff for that ad and states exactly the contribution that row states.
+        Anything else is refused with the reason, and nothing the model claims is
+        used until it is verified.
+        """
+        if isinstance(terms_json, str):
+            try:
+                claimed = json.loads(terms_json)
+            except ValueError:
+                return {"error": "terms_json must be a JSON array of {ad, contribution_per_order, source_id}"}
+        else:
+            claimed = terms_json or []
+        truth = self._truth_terms()
+        verified, rejected = [], []
+        for row in claimed if isinstance(claimed, list) else []:
+            if not isinstance(row, dict):
+                rejected.append({"row": row, "reason": "each term must be an object"})
+                continue
+            kind = str(row.get("kind") or "contribution")
+            ad = str(row.get("ad") or "")
+            source = str(row.get("source_id") or "")
+            if kind == "unit_value":
+                verified.append(row) if self._check_unit_value(row, rejected) else None
+                continue
+            if kind == "measurement":
+                verified.append(row) if self._check_measurement(row, rejected) else None
+                continue
+            try:
+                value = float(row.get("contribution_per_order"))
+            except (TypeError, ValueError):
+                rejected.append({"row": row, "reason": "contribution_per_order must be a number"})
+                continue
+            term = truth.get((ad, source))
+            if term is None:
+                rejected.append({"row": row,
+                                 "reason": "no limit row %s for %s is in force at the cutoff"
+                                           % (source or "(none named)", ad or "(no ad)")})
+                continue
+            if abs(value - term["contribution_per_order"]) > 1e-9:
+                rejected.append({"row": row,
+                                 "reason": "that row states %.2f, not %.2f"
+                                           % (term["contribution_per_order"], value)})
+                continue
+            verified.append({"ad": ad, "source_id": source,
+                             "contribution_per_order": value,
+                             "source": term["source"][:200]})
+        self.verified_terms = verified
+        return {"verified": verified, "rejected": rejected,
+                "count": len(verified),
+                "note": "Only verified terms may be used; the allocator applies the same rows."}
+
+    def _check_unit_value(self, row, rejected):
+        """A per-unit value the model says the request states, checked against the text."""
+        ad = str(row.get("ad") or "")
+        try:
+            value = float(row.get("value", row.get("unit_value")))
+        except (TypeError, ValueError):
+            rejected.append({"row": row, "reason": "value must be a number"})
+            return False
+        question = self.case.get("question") or ""
+        stated = {}
+        for amount, ad_id in allocate_mod._UNIT_VALUE_RE.findall(question):
+            try:
+                stated.setdefault(ad_id, float(amount))
+            except ValueError:
+                continue
+        if ad not in stated:
+            rejected.append({"row": row,
+                             "reason": "the request states no per-unit value for %s" % (ad or "(no ad)")})
+            return False
+        if abs(stated[ad] - value) > 1e-9:
+            rejected.append({"row": row, "reason": "the request states %.2f for %s, not %.2f"
+                                                   % (stated[ad], ad, value)})
+            return False
+        row["verified_against"] = "question text of %s" % self.case["case_id"]
+        return True
+
+    def _check_measurement(self, row, rejected):
+        """A measurement note the model quotes, checked against the report that states it."""
+        source = str(row.get("source_id") or "")
+        quote = str(row.get("quote") or "").strip()
+        for scope in self._scopes:
+            for delivery in self.dataset.deliveries_by_scope.get(scope["scope_id"], []):
+                for report in self.dataset.outcomes_by_delivery.get(delivery["delivery_id"], []):
+                    if report["report_id"] != source:
+                        continue
+                    if (report.get("reported_on") or "") > self.as_of:
+                        rejected.append({"row": row, "reason": "that report is dated after the cutoff"})
+                        return False
+                    text = report.get("measurement_definition") or ""
+                    if not quote:
+                        rejected.append({"row": row, "reason": "quote the measurement note you rely on"})
+                        return False
+                    if quote.lower() not in text.lower():
+                        rejected.append({"row": row,
+                                         "reason": "that report's note does not contain the quote"})
+                        return False
+                    self._sources.append(report["report_id"])
+                    row["verified_against"] = "report %s" % source
+                    return True
+        rejected.append({"row": row, "reason": "no report %s is visible at the cutoff"
+                                               % (source or "(none named)")})
+        return False
+
+    def _tool_terms(self, why=""):
+        from . import terms as terms_mod
+        budget = allocate_mod._to_float(self.case.get("budget_usd")) or 0.0
+        incentive = allocate_mod._to_float(self.case.get("incentive_cost_usd")) or 0.0
+        rows = []
+        for cand in allocate_mod.build_candidates(self.dataset, self.case, self.as_of):
+            term = terms_mod.terms_for_candidate(cand)
+            if term is None:
+                continue
+            net, projected = terms_mod.net_for(cand, term["contribution_per_order"], budget, incentive)
+            rows.append({"ad": cand.ad_id, "scope": cand.scope_id,
+                         "contribution_per_order": term["contribution_per_order"],
+                         "limit_id": term["limit_id"],
+                         "projected_outcomes": projected,
+                         "projected_net_value_usd": net,
+                         "source": term["source"][:200]})
+        return {"reservation_request": terms_mod.is_reservation_case(self.case),
+                "budget_usd": budget,
+                "per_order_incentive_usd": incentive,
+                "rule": "projected outcomes = price x historical outcomes per historical ad "
+                        "dollar, rounded down; net = (contribution - incentive) x projected - price",
+                "terms": rows}
+
+    def _objective_reason(self, cand):
+        """Why this candidate is the wrong choice for the client's objective, or None."""
+        from . import terms as terms_mod
+        if self.case.get("objective") != "net_value":
+            return None
+        if terms_mod.is_reservation_case(self.case):
+            best = self._best_booking()
+            term = terms_mod.terms_for_candidate(cand)
+            if best is None or term is None:
+                return None
+            mine = terms_mod.net_for(
+                cand, term["contribution_per_order"],
+                allocate_mod._to_float(self.case.get("budget_usd")) or 0.0,
+                allocate_mod._to_float(self.case.get("incentive_cost_usd")) or 0.0)[0]
+            if (best[1], best[2]) == (cand.ad_id, cand.scope_id):
+                return None          # this is the best booking, so it is the right choice
+            if best[0] > mine + 0.005:
+                return ("%s in %s projects %.2f net value, more than this booking's %.2f"
+                        % (best[1], best[2], best[0], mine))
+            return None
+        if (cand.primary_value or 0) <= 0:
+            return "its own net value is %.2f, so it is not fundable" % (cand.primary_value or 0)
+        return None
+
+    def _best_booking(self):
+        from . import terms as terms_mod
+        budget = allocate_mod._to_float(self.case.get("budget_usd")) or 0.0
+        incentive = allocate_mod._to_float(self.case.get("incentive_cost_usd")) or 0.0
+        best = None
+        for cand in allocate_mod.build_candidates(self.dataset, self.case, self.as_of):
+            term = terms_mod.terms_for_candidate(cand)
+            if term is None or not cand.fundable:
+                continue
+            net = terms_mod.net_for(cand, term["contribution_per_order"], budget, incentive)[0]
+            if best is None or net > best[0]:
+                best = (net, cand.ad_id, cand.scope_id)
+        return best
+
+    def _tool_propose_plan(self, plan=None, plan_json=None, why="", path=None,
+                           focus_ad=None, element=None, proposed_change=None,
+                           justification=None, risk=""):
         if plan is None and isinstance(plan_json, str) and plan_json.strip():
             try:
                 plan = json.loads(plan_json)
@@ -147,6 +391,10 @@ class PlanTools(EvidenceTools):
             if amount <= 0:
                 rejected.append({"row": row, "reason": "amount must be above zero"})
                 continue
+            objective_reason = self._objective_reason(cand)
+            if objective_reason:
+                rejected.append({"row": row, "reason": objective_reason})
+                continue
             scope_cap = cand.scope.get("max_spend_usd")
             if scope_cap is not None:
                 scope_left.setdefault(scope, float(scope_cap))
@@ -171,6 +419,16 @@ class PlanTools(EvidenceTools):
         unallocated = round(budget - spent, 2)
         self.accepted_plan = {"allocations": accepted, "unallocated_usd": unallocated,
                               "path": (why or "")[:300]}
+        # A proposal that carries the notes is a complete finish: the agent commits
+        # its plan and its reasoning in one action, which keeps a live case inside
+        # the command budget without weakening the validator.
+        self.accepted_finish = None
+        if accepted and justification:
+            self.accepted_finish = {"action": "finish", "plan": accepted,
+                                    "unallocated_usd": unallocated, "path": path,
+                                    "focus_ad": focus_ad, "element": element,
+                                    "proposed_change": proposed_change,
+                                    "justification": justification, "risk": risk or ""}
         reference = self.reference_plan or self._reference()
         self.plan_calls.append({
             "proposed": len(rows), "accepted": len(accepted), "rejected": len(rejected),
@@ -245,6 +503,11 @@ def validate_plan(action, tools):
     if abs(unallocated - round(float(tools.accepted_plan["unallocated_usd"]), 2)) > 0.01:
         errors.append("unallocated_usd does not match the accepted split (%.2f)"
                       % tools.accepted_plan["unallocated_usd"])
+    if not tools.accepted_plan["allocations"]:
+        best = tools._best_booking()
+        if best is not None and best[0] > 0:
+            errors.append("the whole budget cannot be left unallocated while %s in %s "
+                          "projects %.2f net value" % (best[1], best[2], best[0]))
     return errors
 
 
@@ -289,8 +552,16 @@ class PlanLoop:
                     {"role": "user", "content": self._task_message()}]
         tool_schema = _tool_schema(self.tools.menu())
         final = None
+        import os as _os, sys as _sys, time as _time
+        debug = bool(_os.environ.get("AGENT_DEBUG"))
         for step in range(1, self.max_steps + 1):
+            if debug:
+                print("  call %d start" % step, file=_sys.stderr, flush=True)
+            _t0 = _time.time()
             reply = self.model.chat(messages, tools=tool_schema)
+            if debug:
+                print("  call %d done in %.1fs ok=%s" % (step, _time.time() - _t0, reply is not None),
+                      file=_sys.stderr, flush=True)
             if reply is None:
                 result.finish_reason = "model call failed: %s" % getattr(self.model, "last_error", "")
                 result.fallback = True
@@ -304,11 +575,28 @@ class PlanLoop:
                 result.steps.append({"step": step, "action": "unparsed",
                                      "raw": (reply.text or "")[:200]})
                 continue
+            # Some models put the tool name in "action" instead of "tool".
+            # Accept that shape rather than losing the call.
+            name = action.get("action")
+            if name not in ("tool", "finish", "unparsed") \
+                    and any(t["name"] == name for t in self.tools.menu()):
+                args = {k: v for k, v in action.items() if k != "action"}
+                action = {"action": "tool", "tool": name, "args": args,
+                          "why": args.get("why", "")}
             if action.get("action") == "finish":
                 final = action
                 result.steps.append({"step": step, "action": "finish"})
                 break
             tool_name = action.get("tool")
+            if not tool_name:
+                messages.append({"role": "assistant", "content": reply.text or json.dumps(action)})
+                messages.append({"role": "user", "content":
+                                 "That tool call had no name. Use one of: %s."
+                                 % ", ".join(t["name"] for t in self.tools.menu())})
+                result.steps.append({"step": step, "action": "unparsed",
+                                     "raw": (reply.text or "")[:200],
+                                     "tool_calls": getattr(reply, "tool_calls", None)})
+                continue
             observation = self.tools.call(tool_name, action.get("args") or {})
             why = action.get("why") or (action.get("args") or {}).get("why") or ""
             result.steps.append({"step": step, "action": "tool", "tool": tool_name,
@@ -317,6 +605,11 @@ class PlanLoop:
                                  "observation": json.dumps(observation)[:MAX_OBSERVATION_CHARS]})
             messages.append({"role": "assistant", "content": json.dumps(action)})
             messages.append({"role": "user", "content": "OBSERVATION: " + _compact(observation)})
+            if tool_name == "propose_plan" and self.tools.accepted_finish is not None:
+                final = self.tools.accepted_finish
+                result.steps.append({"step": step, "action": "finish",
+                                     "note": "plan and notes committed in one call"})
+                break
             if tool_name == "propose_plan" and isinstance(observation, dict) \
                     and observation.get("rejected"):
                 reasons = "; ".join(r.get("reason", "") for r in observation["rejected"])
@@ -400,9 +693,10 @@ class PlanLoop:
                    case.get("budget_usd"), case.get("objective"),
                    case.get("secondary_metric"), case.get("secondary_operator"),
                    case.get("secondary_limit_pct"), case.get("question"))
-                + "\n\nWork fast: call candidates, then call creative once for the ad you "
-                  "intend to fund, then call propose_plan with your split, then finish with "
-                  "exactly what it accepted. An ad must be inspected before it can be funded.")
+                + "\n\nWork fast: call overview, then call propose_plan with the split you "
+                  "recommend, then finish with exactly what it accepted. You may inspect one "
+                  "creative or comparison first if it could change your choice. An ad whose "
+                  "evidence you have not seen cannot be funded.")
 
     def _facts(self):
         """The numbers a written note may cite: the case, the candidates, the accepted split.

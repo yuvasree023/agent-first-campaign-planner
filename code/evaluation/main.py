@@ -32,6 +32,7 @@ Usage:
 import csv
 import json
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -129,6 +130,10 @@ def check_case(dataset, case, plan):
         reported[key] = entry
         problems.extend(_check_metric_entry(dataset, case, entry, as_of))
 
+    # --- economics: a funded booking must have evidence of a gain
+    problems.extend(_check_economics(dataset, case, allocations, budget, as_of, reported,
+                                     evidence))
+
     for allocation in allocations:
         key = (allocation["ad_variant_id"], allocation["scope"]["scope_id"])
         entry = reported.get(key)
@@ -185,6 +190,119 @@ def check_case(dataset, case, plan):
     if not plan.get("rationale", "").strip():
         problems.append("empty rationale")
     return problems
+
+
+CONTRIBUTION_RE = re.compile(
+    r"contribution (?:is\s+)?\$([0-9]+(?:\.[0-9]+)?)\s*(?:usd\s*)?per qualifying order", re.I)
+RESERVATION_RE = re.compile(r"full[- ]budget alternative|reservation price", re.I)
+# A per-ad unit value stated in the request, e.g. "$9.20 per order for ad_101".
+UNIT_VALUE_RE = re.compile(
+    r"\$\s?([0-9]+(?:\.[0-9]+)?)\s*(?:per\s+[a-z][a-z ]{0,24}?\s+)?(?:for|:)\s*(ad_[0-9]+)", re.I)
+
+
+def _check_economics(dataset, case, allocations, budget, as_of, reported, evidence):
+    """Independent checks on the money, not on the plan's own claims.
+
+    Two things this evaluator used to miss: a net_value request that funds a
+    booking whose own reported net value is negative, and a reservation request
+    that funds a booking whose signed contribution term is not visible at the
+    cutoff or that projects a negative net value on the request's own arithmetic.
+    """
+    problems = []
+    if case.get("objective") != "net_value" or not allocations:
+        return problems
+    question = case.get("question") or ""
+    reservation = bool(RESERVATION_RE.search(question))
+    incentive = float(case.get("incentive_cost_usd") or 0) or 0.0
+
+    for allocation in allocations:
+        ad_id = allocation.get("ad_variant_id")
+        scope_id = (allocation.get("scope") or {}).get("scope_id")
+        entry = reported.get((ad_id, scope_id)) or {}
+        primary = (entry.get("primary") or {})
+        if not reservation:
+            value = primary.get("value")
+            if primary.get("name") == "net_value" and value is not None and float(value) <= 0:
+                problems.append("funded %s in %s although its own reported net value is %.2f"
+                                % (ad_id, scope_id, float(value)))
+            continue
+        limit = dataset.ad_limit_cap(ad_id, scope_id, as_of)
+        contribution = None
+        if limit is not None:
+            match = CONTRIBUTION_RE.search(limit["limit"].get("reason") or "")
+            if match:
+                contribution = float(match.group(1))
+        if contribution is None:
+            problems.append("funded %s in %s without a contribution term visible at the cutoff"
+                            % (ad_id, scope_id))
+            continue
+        cited = {(ref.get("source_id") or "") for ref in evidence}
+        if limit is not None and limit["limit"]["limit_id"] not in cited:
+            problems.append("the stated contribution term %s is not cited in the evidence"
+                            % limit["limit"]["limit_id"])
+        outcomes, spend = _outcomes_and_spend(dataset, ad_id, scope_id, as_of,
+                                              case.get("success_event"))
+        if spend:
+            projected = int(float(budget) * outcomes / spend)
+            net = round((contribution - incentive) * projected - float(budget), 2)
+            if net <= 0:
+                problems.append("funded %s in %s although it projects %.2f net value"
+                                % (ad_id, scope_id, net))
+                continue
+            best = _best_projection(dataset, case, budget, as_of, incentive)
+            if best and best[0] > net + 0.005:
+                problems.append("funded %s in %s although %s projects %.2f net value"
+                                % (ad_id, scope_id, best[1], best[0]))
+    return problems
+
+
+def _best_projection(dataset, case, budget, as_of, incentive):
+    """The highest projected net value among bookings with a signed contribution term."""
+    best = None
+    for scope in dataset.eligible_scopes(case["case_id"]):
+        scope_id = scope["scope_id"]
+        for delivery in dataset.deliveries_by_scope.get(scope_id, []):
+            ad_id = delivery["ad_id"]
+            limit = dataset.ad_limit_cap(ad_id, scope_id, as_of)
+            if limit is None:
+                continue
+            match = CONTRIBUTION_RE.search(limit["limit"].get("reason") or "")
+            if not match:
+                continue
+            outcomes, spend = _outcomes_and_spend(dataset, ad_id, scope_id, as_of,
+                                                  case.get("success_event"))
+            if not spend:
+                continue
+            projected = int(float(budget) * outcomes / spend)
+            net = round((float(match.group(1)) - incentive) * projected - float(budget), 2)
+            label = "%s in %s" % (ad_id, scope_id)
+            if best is None or net > best[0]:
+                best = (net, label)
+    return best
+
+
+def _outcomes_and_spend(dataset, ad_id, scope_id, as_of, event=None):
+    """Whole settled outcomes and spend for one ad in one placement, from the raw rows.
+
+    Only rows visible at the cutoff count, and a report whose settles_on date is
+    after the cutoff has not settled, so it contributes nothing.
+    """
+    outcomes = 0
+    spend = 0.0
+    for delivery in dataset.deliveries_by_scope.get(scope_id, []):
+        if delivery["ad_id"] != ad_id or delivery["delivery_date"] > as_of:
+            continue
+        spend += float(delivery.get("spend_usd") or 0)
+        for report in dataset.outcomes_by_delivery.get(delivery["delivery_id"], []):
+            if (report.get("reported_on") or "") > as_of:
+                continue
+            settles = report.get("settles_on")
+            if settles and settles > as_of:
+                continue
+            if event and report.get("event") != event:
+                continue
+            outcomes += int(report.get("count") or 0)
+    return outcomes, spend
 
 
 def _check_metric_entry(dataset, case, entry, as_of):
@@ -374,8 +492,56 @@ def main():
     passed, total = write_report(
         verdicts, os.path.join(HERE, "evaluation.md"),
         {"requests": total, "out": os.path.relpath(output_path, ROOT)})
+    write_usage_report(output_path, total, passed,
+                       os.path.join(HERE, "usage_report.md"))
     print(json.dumps({"cases": total, "pass": passed, "review": total - passed}, indent=2))
     return 0
+
+
+def write_usage_report(output_path, total, passed, path):
+    """What this run actually used, written next to the evaluation report.
+
+    The deterministic path makes no model calls, and the agent path records its
+    own counts in its run summary; this file states which one produced the rows
+    rather than implying a model was involved when it was not.
+    """
+    summary_path = os.path.join(ROOT, "agent_first_traces", "run_summary.json")
+    lines = ["# Usage report", "",
+             "Rows evaluated: %d" % total,
+             "Passing: %d" % passed,
+             "Needs review: %d" % (total - passed),
+             "Output: %s" % os.path.relpath(output_path, ROOT),
+             ""]
+    if os.path.exists(summary_path):
+        try:
+            with open(summary_path, encoding="utf-8") as fh:
+                summary = json.load(fh)
+        except (OSError, ValueError):
+            summary = {}
+        agent_cases = summary.get("cases")
+        lines += ["## Agent run", "",
+                  "Cases in that agent run: %s" % agent_cases,
+                  "Rows evaluated here: %d" % total,
+                  "Provider: %s" % summary.get("provider", "unknown"),
+                  "Model calls: %s" % summary.get("model_calls", 0),
+                  "Model failures: %s" % summary.get("model_failures", 0),
+                  "Prompt tokens: %s" % summary.get("prompt_tokens", 0),
+                  "Completion tokens: %s" % summary.get("completion_tokens", 0),
+                  "Vision calls: %s" % summary.get("vision_calls", 0),
+                  "Plans from the agent: %s" % summary.get("plans_from_agent", 0),
+                  "Plans from fallback: %s" % summary.get("plans_from_fallback", 0),
+                  ""]
+        if agent_cases is not None and agent_cases != total:
+            lines += ["The agent summary covers %s cases while this report evaluates %d rows. "
+                      "They are different scopes: the verdicts above are about the output file, "
+                      "not about the agent run." % (agent_cases, total), ""]
+    else:
+        lines += ["## Model usage", "",
+                  "No agent run summary was found beside the output, so these rows were "
+                  "produced by the deterministic path: no model calls were made.",
+                  ""]
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":

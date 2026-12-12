@@ -49,7 +49,7 @@ class EvidenceTools:
             {"name": "creative", "args": {"ad": "ad id"},
              "description": "Copy, call to action and media path for one ad."},
             {"name": "analyze_image", "args": {"ad": "ad id"},
-             "description": "Describe the ad's image, or three frames of its video. Cached per ad."},
+             "description": "Describe the ad's image, or four frames of its video (the opening frame, then 15, 50 and 90 percent). Cached per ad."},
             {"name": "finish", "args": {"focus_ad": "ad id", "element": "creative element",
                                         "proposed_change": "one sentence", "justification":
                                         "two sentences", "risk": "one line or empty"},
@@ -126,6 +126,7 @@ class EvidenceTools:
                 self._sources.append(report_id)
             if cand.ad_limit is not None:
                 self._sources.append(cand.ad_limit["limit"]["limit_id"])
+            self._sources.append(cand.ad_id)
             rows.append({
                 "ad": cand.ad_id,
                 "scope": cand.scope_id,
@@ -154,6 +155,7 @@ class EvidenceTools:
                 self._sources.append(report["report_id"])
                 out.append({"report_id": report["report_id"], "count": report["count"],
                             "reported_on": report["reported_on"], "settles_on": report["settles_on"],
+                            "measurement_definition": report.get("measurement_definition"),
                             "visible_at_cutoff": True})
         return {"ad": ad, "scope": scope, "success_event": self.case["success_event"],
                 "reports": out}

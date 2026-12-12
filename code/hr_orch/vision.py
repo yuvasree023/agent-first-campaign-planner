@@ -1,4 +1,5 @@
-"""Creative perception: describe an ad's image, or three frames of its video.
+"""Creative perception: describe an ad's image, or four frames of its video,
+including the opening frame where the hook lives.
 
 The problem statement asks the agent to inspect the creative when a detail could
 change the recommendation, so this module turns a media file into a short
@@ -26,6 +27,7 @@ PROMPT = (
     "You are looking at advertising creative for a paid social campaign. "
     "Describe only what is visible. Reply with one JSON object and nothing else: "
     '{"scene": "one sentence on what the viewer sees", '
+    '"product": "the product, offer or subject being sold, as shown, or empty", '
     '"on_screen_text": "any text burned into the image, or empty", '
     '"call_to_action": "the action the creative pushes, or empty"}'
 )
@@ -79,6 +81,7 @@ class Vision:
             return None
         described = {
             "scene": str(parsed.get("scene") or "").strip()[:300],
+            "product": str(parsed.get("product") or "").strip()[:160],
             "on_screen_text": str(parsed.get("on_screen_text") or "").strip()[:200],
             "call_to_action": str(parsed.get("call_to_action") or "").strip()[:120],
             "media_path": ad.get("media_path"),
@@ -113,7 +116,7 @@ class Vision:
             return []
         frames = []
         with tempfile.TemporaryDirectory() as tmp:
-            for index, fraction in enumerate((0.1, 0.5, 0.9), start=1):
+            for index, fraction in enumerate((0.0, 0.15, 0.5, 0.9), start=1):
                 stamp = max(0.0, duration * fraction)
                 target = os.path.join(tmp, "frame%d.jpg" % index)
                 command = [self.ffmpeg, "-loglevel", "error", "-ss", "%.2f" % stamp,

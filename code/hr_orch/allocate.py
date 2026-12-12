@@ -24,9 +24,10 @@ unallocated, because the agent never books spend the evidence does not support.
 import re
 
 from . import metrics
+from . import terms
 
 # Some requests quote the signed contribution inside the question instead of
-# the request row.
+# the request row, e.g. "$22 per qualifying unit for ad_09 and $25 for ad_11".
 _UNIT_VALUE_RE = re.compile(
     r"\$\s?(\d+(?:\.\d+)?)\s*(?:per\s+[a-z][a-z ]{0,24}?\s+)?(?:for|:)\s*(ad_\d+)", re.I)
 # A reservation priced as one whole block: at most one is booked, and only if
@@ -236,8 +237,20 @@ def allocate(case, candidates):
 
     ``allocations`` is a list of dicts ready for ``allocations_json``, in the
     order the money was committed.
+
+    Two rules sit above the rollout:
+
+    * when the request states a reservation price and a signed contribution per
+      qualifying order, the money goes to the booking with the best *projected*
+      net value, and only if that value is positive (see ``_allocate_reservation``);
+    * on a net_value request, a candidate whose own net value is negative is
+      never funded, whatever the ranking says.
     """
     budget = _to_float(case.get("budget_usd")) or 0.0
+    if terms.is_reservation_case(case):
+        reservation = _allocate_reservation(case, candidates, budget)
+        if reservation is not None:
+            return reservation
     if is_single_block(case):
         return _allocate_single_block(case, candidates, budget)
 
@@ -246,7 +259,12 @@ def allocate(case, candidates):
     ad_left = {}
     allocations = []
 
-    for cand in ranking(case["objective"], candidates):
+    ranked = ranking(case["objective"], candidates)
+    if case.get("objective") == "net_value":
+        # Never move money into a booking whose own net value is negative.
+        ranked = [c for c in ranked if (c.primary_value or 0) > 0]
+
+    for cand in ranked:
         scope_cap = cand.scope.get("max_spend_usd")
         if scope_cap is None:
             scope_room = remaining
@@ -280,6 +298,39 @@ def allocate(case, candidates):
     return allocations, _clean_number(round(budget - sum(a["allocation_usd"] for a in allocations), 2))
 
 
+def _allocate_reservation(case, candidates, budget):
+    """One full-budget booking, chosen on projected net value.
+
+    The request says how to project: reservation price times historical outcomes
+    per historical ad dollar, rounded down; contribution per order minus the
+    per-order incentive, times those outcomes, minus the price. A booking that
+    projects a negative net value is not funded, and the budget stays unallocated.
+    Returns None when no candidate carries a signed contribution term, so the
+    ordinary rollout still applies.
+    """
+    incentive = _to_float(case.get("incentive_cost_usd")) or 0.0
+    price = budget
+    scored = []
+    for cand in candidates:
+        term = terms.terms_for_candidate(cand)
+        if term is None:
+            continue
+        if not cand.fundable:
+            continue
+        net, projected = terms.net_for(cand, term["contribution_per_order"], price, incentive)
+        scored.append((net, projected, cand, term))
+    if not scored:
+        return None
+    scored.sort(key=lambda row: (-row[0], row[2].scope_id, row[2].ad_id))
+    best_net, projected, cand, term = scored[0]
+    if best_net <= 0:
+        return [], _clean_number(round(budget, 2))
+    amount = round(min(budget, float(cand.ad_limit["cap"]) if cand.ad_limit else budget), 2)
+    return ([{"ad_variant_id": cand.ad_id, "scope": {"scope_id": cand.scope_id},
+              "allocation_usd": _clean_number(amount)}],
+            _clean_number(round(budget - amount, 2)))
+
+
 def _allocate_single_block(case, candidates, budget):
     """Book one whole block, or nothing when no alternative projects a gain.
 
@@ -300,6 +351,11 @@ def _allocate_single_block(case, candidates, budget):
     best = None
     for cand in pool:
         if not cand.spend or cand.outcomes is None:
+            continue
+        if (case.get("objective") == "net_value" and not have_values
+                and (cand.primary_value or 0) < 0):
+            # No unit value and no signed term: the only evidence on offer is a
+            # negative net value, so this block is not funded.
             continue
         projected = int(budget * cand.outcomes / cand.spend)
         if have_values:

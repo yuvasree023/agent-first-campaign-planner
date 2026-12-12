@@ -1,10 +1,5 @@
-.env
-.env.*
-__pycache__/
-*.py[cod]
-.cache/
-dataset/
-agent_first_traces/
+code/.cache/
 agent_traces/
-output.csv
-samples_out.csv
+agent_first_traces/
+__pycache__/
+*.pyc

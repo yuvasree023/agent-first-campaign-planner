@@ -71,7 +71,7 @@ class OpenAICompatModel:
 
     # Some hosted gateways sit behind bot protection that rejects the default
     # Python user agent with a 403. A plain browser string is accepted.
-    USER_AGENT = "Mozilla/5.0 (compatible; campaign-budget-agent/1.0)"
+    USER_AGENT = "Mozilla/5.0 (compatible; orchestrate-agent/1.0)"
 
     def __init__(self, base_url, model, api_key, timeout=45, temperature=0.2, max_tokens=400):
         self.base_url = base_url.rstrip("/")
@@ -124,7 +124,8 @@ class OpenAICompatModel:
             except urllib.error.HTTPError as exc:
                 detail = exc.read()[:400].decode("utf-8", "replace")
                 self.last_error = "HTTP %s: %s" % (exc.code, detail[:300])
-                if exc.code in (429, 503) and attempt < 6:
+                daily = "per day" in detail.lower() or "tpd" in detail.lower()
+                if exc.code in (429, 503) and attempt < 6 and not daily:
                     self.rate_limit_waits += 1
                     time.sleep(_retry_delay(detail, attempt))
                     continue

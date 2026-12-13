@@ -140,6 +140,10 @@ class EvidenceTools:
                               "operator": cand.secondary.get("operator"),
                               "meets_limit": cand.secondary.get("meets_limit")},
                 "ad_limit_usd": cand.ad_limit["cap"] if cand.ad_limit else None,
+                "evidence": {"outcome_reports": list(cand.outcome_report_ids),
+                             "secondary_reports": list(cand.secondary.get("report_ids", [])),
+                             "ad_limit_id": (cand.ad_limit["limit"]["limit_id"]
+                                             if cand.ad_limit else None)},
                 "fundable": cand.fundable,
             })
         return {"as_of": self.as_of, "candidates": rows}

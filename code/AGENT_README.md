@@ -15,13 +15,19 @@ described by a multimodal model and cached per ad.
 
 ## What the model decides, and what code decides
 
-The model decides the path: which evidence matters, which booking or bookings to fund, how
+This is the experimental agent-first path (``code/agent_first.py``). Here the model decides
+the path: which evidence matters, which booking or bookings to fund, how
 much of the budget to commit, whether to hold the budget, and what to say about the
 creative. Code decides whether that path is legal. It applies the `as_of` cutoff,
 eligibility, the protected metric, the placement cap, the ad cap and the budget, and it
 refuses a row that contradicts the client's objective. If the model never commits a split,
 or commits one that does not match what the validator accepted, the deterministic plan is
 used and the run is marked as a fallback.
+
+Measured over 37 live sample requests, this path matched the deterministic plan on 34 of
+them, fell back on 8, and produced one allocation the evaluator flags. The recommended
+configuration keeps allocation in code and uses the model only to read terms and explain;
+see ``code/agent_main.py`` and the top-level README.
 
 ## Terms from text, checked before they are used
 

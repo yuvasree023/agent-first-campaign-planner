@@ -189,6 +189,213 @@ def check_case(dataset, case, plan):
 
     if not plan.get("rationale", "").strip():
         problems.append("empty rationale")
+
+    # --- the rationale has to agree with the row it sits on
+    from evaluation.rationale_check import check_row as check_rationale
+    problems.extend(check_rationale(plan))
+
+    # --- allocation quality: a better fundable ad may not be skipped, and
+    #     fundable budget may not be left unused, without a cited reason
+    problems.extend(_check_allocation_quality(dataset, case, allocations, unallocated,
+                                              plan.get("rationale") or "", as_of))
+    return problems
+
+
+QUOTED_UNIT_RE = re.compile(
+    r"\$\s?([0-9]+(?:\.[0-9]+)?)\s*(?:per\s+[a-z][a-z ]{0,24}?\s+)?(?:for|:)\s*(ad_[0-9]+)", re.I)
+
+CITED_SOURCE_RE = re.compile(r"\b((?:outcome|secondary)-report_[0-9]+|ad-limit_[0-9]+|ab_[0-9]+)\b")
+
+
+def _cited_sources(text, known):
+    """The sources a rationale actually names, keeping only ids that exist."""
+    return {sid for sid in CITED_SOURCE_RE.findall(text or "") if sid in known}
+
+
+def _latest(rows, as_of, date_key="reported_on"):
+    """The newest row that was visible at the cutoff, or None."""
+    seen = [r for r in rows if (r.get(date_key) or "") <= as_of]
+    if not seen:
+        return None
+    return sorted(seen, key=lambda r: r.get(date_key) or "")[-1]
+
+
+def _meets(value, operator, limit):
+    if value is None or limit is None:
+        return None
+    if operator == "<=":
+        return value <= limit + 1e-9
+    if operator == ">=":
+        return value >= limit - 1e-9
+    if operator == "<":
+        return value < limit - 1e-9
+    if operator == ">":
+        return value > limit + 1e-9
+    return abs(value - limit) <= 1e-9
+
+
+def _rebuild_candidates(dataset, case):
+    """What the cutoff evidence supports, rebuilt here from the raw tables.
+
+    This does not call the allocator: the deliveries, the outcome counts, the
+    protected metric, the ad limits and the ranking are all computed from the
+    dataset rows, so a shared mistake in the planner cannot hide from the check.
+    """
+    as_of = case["as_of"]
+    objective = case.get("objective")
+    event = case.get("success_event")
+    metric_name = (case.get("secondary_metric") or "").strip().lower()
+    operator = (case.get("secondary_operator") or "").strip()
+    limit = float(case["secondary_limit_pct"]) if case.get("secondary_limit_pct") else None
+    unit = float(case.get("outcome_value_usd") or 0) - float(case.get("incentive_cost_usd") or 0)
+    quoted = {}
+    if not case.get("outcome_value_usd"):
+        for amount, ad_id in QUOTED_UNIT_RE.findall(case.get("question") or ""):
+            try:
+                quoted.setdefault(ad_id, float(amount))
+            except ValueError:
+                continue
+
+    grouped = {}
+    for scope in dataset.eligible_scopes(case["case_id"]):
+        for delivery in dataset.deliveries_by_scope.get(scope["scope_id"], []):
+            if delivery["delivery_date"] <= as_of:
+                grouped.setdefault((delivery["ad_id"], scope["scope_id"]), []).append(delivery)
+
+    out = []
+    for (ad_id, scope_id), group in grouped.items():
+        spend = round(sum(float(d["spend_usd"]) for d in group), 2)
+        outcomes = 0
+        report_ids = []
+        settled = True
+        for delivery in group:
+            rows = [r for r in dataset.outcomes_by_delivery.get(delivery["delivery_id"], [])
+                    if r["event"] == event]
+            report = _latest(rows, as_of)
+            if report is None or report.get("count") is None:
+                settled = False
+                continue
+            outcomes += int(report["count"])
+            report_ids.append(report["report_id"])
+
+        secondary_ok, secondary_value, secondary_ids = None, None, []
+        if metric_name:
+            numerator = denominator = 0
+            have = False
+            for delivery in group:
+                rows = [r for r in dataset.secondary_by_delivery.get(delivery["delivery_id"], [])
+                        if (r.get("metric") or "").strip().lower() == metric_name]
+                report = _latest(rows, as_of)
+                if report is None:
+                    continue
+                secondary_ids.append(report["report_id"])
+                if report.get("numerator") is not None and report.get("denominator"):
+                    numerator += float(report["numerator"])
+                    denominator += float(report["denominator"])
+                    have = True
+            if have and denominator:
+                secondary_value = round(100.0 * numerator / denominator, 2)
+                secondary_ok = _meets(secondary_value, operator, limit)
+
+        limits = [r for r in dataset.limits_by_scope.get(scope_id, [])
+                  if r["ad_id"] == ad_id and r["reported_on"] <= as_of
+                  and r["effective_on"] <= as_of]
+        cap = None
+        if limits:
+            limits.sort(key=lambda r: (r["effective_on"], r["reported_on"], r["limit_id"]))
+            last = limits[-1]
+            cap = float(last["max_spend_usd"] if last["max_spend_usd"] is not None
+                        else last["remaining_capacity"])
+            report_ids.append(last["limit_id"])
+
+        fundable = settled and (not metric_name or secondary_ok is True) and (cap is None or cap > 0)
+        if objective == "cost_per_outcome":
+            value = round(spend / outcomes, 2) if outcomes else None
+            key = value if value is not None else float("inf")
+            fundable = fundable and outcomes > 0
+        elif objective == "max_confirmed_outcomes":
+            key = -outcomes
+        else:
+            per_unit = unit if case.get("outcome_value_usd") else (
+                quoted.get(ad_id, 0.0) - float(case.get("incentive_cost_usd") or 0))
+            value = round(outcomes * per_unit - spend, 2)
+            key = -(value / spend) if spend else float("-inf")
+            if value <= 0:
+                fundable = False
+        out.append({"ad": ad_id, "scope": scope_id, "spend": spend, "outcomes": outcomes,
+                    "report_ids": report_ids, "secondary_ok": secondary_ok, "cap": cap,
+                    "fundable": fundable, "key": key})
+    out.sort(key=lambda c: (c["key"], c["scope"], c["ad"]))
+    return out
+
+
+def _check_allocation_quality(dataset, case, allocations, unallocated, rationale, as_of):
+    """Two quality checks the objective check used to miss entirely.
+
+    It only looked at net_value. Here any objective is judged on candidates this
+    module rebuilds from the raw cutoff evidence, not on the planner's own
+    ranking: if a fundable candidate ranks better than one that was funded, the
+    rationale has to name evidence about that candidate; and money left over
+    while a better-ranked candidate still has room needs the same. A report about
+    some other ad does not count. Splitting money across two ads is not a skip;
+    only an ad the plan left out entirely can be one.
+    """
+    problems = []
+    known = _source_index(dataset)
+    objective = case.get("objective")
+    order = [c for c in _rebuild_candidates(dataset, case) if c["fundable"]]
+    if not order:
+        return problems
+    rank_of = {(c["ad"], c["scope"]): i for i, c in enumerate(order)}
+    funded, scope_spend = {}, {}
+    for allocation in allocations:
+        key = (allocation.get("ad_variant_id"), (allocation.get("scope") or {}).get("scope_id"))
+        amount = float(allocation.get("allocation_usd") or 0)
+        funded[key] = funded.get(key, 0.0) + amount
+        scope_spend[key[1]] = scope_spend.get(key[1], 0.0) + amount
+    if not funded:
+        return problems
+    caps = {s["scope_id"]: s.get("max_spend_usd") for s in dataset.eligible_scopes(case["case_id"])}
+    cited = _cited_sources(rationale, known)
+
+    def citable(cand):
+        return {i for i in cand["report_ids"] if i in known}
+
+    def cites(cand):
+        return bool(cited & citable(cand))
+
+    def room(cand):
+        left = float("inf")
+        if cand["cap"] is not None:
+            left = min(left, cand["cap"] - funded.get((cand["ad"], cand["scope"]), 0.0))
+        cap = caps.get(cand["scope"])
+        if cap is not None:
+            left = min(left, float(cap) - scope_spend.get(cand["scope"], 0.0))
+        return left
+
+    for key in funded:
+        if key not in rank_of:
+            continue
+        skipped = [c for c in order[:rank_of[key]]
+                   if (c["ad"], c["scope"]) not in funded and room(c) > 0.005]
+        cap_explains = bool(skipped) and skipped[0]["cap"] is not None and \
+            float(skipped[0]["cap"]) < funded[key] and cites(skipped[0])
+        if skipped and not cap_explains:
+            best = skipped[0]
+            problems.append(
+                "funded %s/%s while %s/%s ranks better on %s and the rationale cites no "
+                "evidence about it" % (key[0], key[1], best["ad"], best["scope"], objective))
+
+    if unallocated is not None and unallocated > 0.005:
+        for cand in order:
+            # A limit caps how much can go to an ad; it never makes an available
+            # amount unusable, so no citation excuses this.
+            if room(cand) <= 0.005:
+                continue
+            problems.append(
+                "left %.2f unused while %s/%s had room on %s and the rationale cites no "
+                "evidence about it" % (unallocated, cand["ad"], cand["scope"], objective))
+            break
     return problems
 
 
@@ -485,9 +692,13 @@ def write_report(verdicts, path, run_meta):
 def main():
     output_path = os.path.join(ROOT, "output.csv")
     dataset_dir = os.path.join(ROOT, "dataset")
-    if len(sys.argv) > 1:
-        output_path = sys.argv[1]
-    dataset, verdicts = evaluate(output_path, dataset_dir)
+    requests_name = "marketing_requests.csv"
+    args = [a for a in sys.argv[1:] if a != "--sample"]
+    if "--sample" in sys.argv[1:]:
+        requests_name = "sample_marketing_requests.csv"
+    if args:
+        output_path = args[0]
+    dataset, verdicts = evaluate(output_path, dataset_dir, requests_name)
     total = len(verdicts)
     passed, total = write_report(
         verdicts, os.path.join(HERE, "evaluation.md"),

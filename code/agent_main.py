@@ -136,7 +136,10 @@ def agent_plan(dataset, case, model, vision, max_steps, trace_dir):
                 "detail": "Inspected by the agent while checking this plan.",
             })
 
-    if result.justification:
+    # The model's note is used only when it survived the check against the
+    # computed facts. A note that failed is discarded and the row keeps its
+    # deterministic wording, so a live model can change words, never money.
+    if result.justification and not result.validation_errors:
         plan["rationale"] = result.justification
 
     if (result.focus_ad and result.element and result.proposed_change

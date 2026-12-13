@@ -97,9 +97,56 @@ class ValidatorTest(unittest.TestCase):
             self.skipTest("no fundable candidate in this sample")
         row = {"ad": fundable[0]["ad"], "scope": fundable[0]["scope"],
                "amount_usd": min(10.0, float(self.case["budget_usd"]))}
-        out = tools.call("propose_plan", {"plan": [row], "why": "a legal split"})
-        self.assertEqual(len(out["accepted"]), 1)
+        # A partial split that leaves fundable budget unused needs a cited reason.
+        uncited = tools.call("propose_plan", {"plan": [row], "why": "a legal split"})
+        self.assertEqual(uncited["accepted"], [])
+        self.assertIn("cite the source", uncited["rejected"][0]["reason"])
+        # A report about the right ad is still not a reason to skip it: a report
+        # is what makes an ad fundable, not what makes it unaffordable. Only the
+        # ad's own spend limit can excuse the choice, and only when it binds.
+        import re as _re
+        named = _re.search(r"(ad_[0-9]+) in (scope_[0-9]+)", uncited["rejected"][0]["reason"])
+        if named is None:
+            self.skipTest("rejection did not name an ad")
+        about = next((c for c in overview["candidates"]
+                      if c["ad"] == named.group(1) and c["scope"] == named.group(2)), None)
+        if about is None:
+            self.skipTest("named ad is not in the overview")
+        ev = about.get("evidence") or {}
+        cite = (ev.get("outcome_reports") or ev.get("secondary_reports") or [ev.get("ad_limit_id")])[0]
+        still = tools.call("propose_plan", {"plan": [row],
+                                            "why": "a legal split; the report is %s" % cite})
+        self.assertEqual(still["accepted"], [],
+                         "citing a report must not excuse skipping a fundable ad")
+
+        # The ranked default spends to the caps and needs no reason for the rest.
+        out = tools.call("propose_plan", {"plan": overview["ranked_default"],
+                                          "why": "follow the ranked default"})
+        self.assertTrue(out["accepted"])
         self.assertEqual(out["rejected"], [])
+
+    def test_a_proposal_whose_rows_are_all_refused_commits_nothing(self):
+        tools = PlanTools(self.dataset, self.case)
+        overview = tools.call("overview", {"why": "read the request"})
+        fundable = [c for c in overview["candidates"] if c.get("fundable")]
+        if not fundable:
+            self.skipTest("no fundable candidate in this sample")
+        row = {"ad": fundable[0]["ad"], "scope": fundable[0]["scope"], "amount_usd": 1.0}
+        out = tools.call("propose_plan", {"plan": [row], "why": "one dollar"})
+        if out["accepted"]:
+            self.skipTest("a one dollar row was legal here")
+        self.assertIsNone(tools.accepted_plan,
+                          "all rows refused must not leave an empty plan accepted")
+
+    def test_committing_nothing_is_refused_when_an_ad_could_take_the_money(self):
+        tools = PlanTools(self.dataset, self.case)
+        overview = tools.call("overview", {"why": "read the request"})
+        fundable = [c for c in overview["candidates"] if c.get("fundable")]
+        if not fundable:
+            self.skipTest("no fundable candidate in this sample")
+        out = tools.call("propose_plan", {"plan": [], "why": "hold the budget"})
+        self.assertEqual(out["accepted"], [])
+        self.assertIn("fund nothing", " ".join(str(r.get("reason")) for r in out["rejected"]))
 
     def test_unknown_candidate_is_refused(self):
         out = self.tools.call("propose_plan", {"plan": [

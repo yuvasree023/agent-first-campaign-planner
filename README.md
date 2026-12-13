@@ -33,11 +33,32 @@ once code has verified it.
 - `code/agent_first.py` - the runner: one case or many, offline stand-in or a live model
 - `code/evaluation/main.py` - the evaluator, which re-derives each plan and writes
   `evaluation.md` and `usage_report.md`
-- `code/tests/` - 41 tests
+- `code/tests/` - 57 tests
+
+## Which path to use
+
+Two paths share the same rules and the same evaluator.
+
+- `code/agent_main.py` is the recommended one. The allocation, metrics,
+  comparisons and evidence are computed in code exactly as in `code/main.py`; the
+  model reads the terms and writes the rationale and the creative note, and a note
+  that fails the check against the computed facts is discarded. A live model can
+  change words, never money. `--provider none` writes the same rows from templates
+  with no model call.
+- `code/agent_first.py` is the experiment: the model chooses the split and the
+  validator accepts or refuses it. It is kept because it is measured, not because
+  it is better.
+
+The measured comparison over the 37 sample requests, run live on 13 December 2026:
+29 rows chosen by the model, 8 deterministic fallbacks, 34 of 37 allocations
+identical to `code/main.py`, three different, and one of those three flagged by the
+evaluator for funding a worse-ranked ad. The model does not beat the rules on
+allocation; its demonstrated value is reading terms and explaining the row.
 
 ## Running it
 
-    python3 code/agent_first.py --sample --provider scripted          # offline, no key
+    python3 code/agent_main.py --provider none                        # explanation-only, no key
+    python3 code/agent_first.py --sample --provider scripted          # agent-first, offline
     python3 code/agent_first.py --provider scripted --out out.csv     # full batch, offline
     LLM_API_KEY=... python3 code/agent_first.py --cases case_59 --provider gemini --out out.csv
     python3 code/evaluation/main.py out.csv
@@ -46,6 +67,7 @@ The dataset is not included; put it at `dataset/`.
 
 ## Status
 
-Verified end to end with a live model on six held-out cases, and offline over the full
-batch with the scripted stand-in. Not validated on a live full batch, and not submitted
-anywhere.
+The deterministic path scores 500 of 500 on the scored set and 37 of 37 on the sample
+requests, with no rationale flags. The agent-first loop has now been run live on all 37
+sample requests: 29 model-chosen plans, 8 fallbacks, 34 of 37 allocations identical to
+the deterministic path. Nothing is submitted anywhere.

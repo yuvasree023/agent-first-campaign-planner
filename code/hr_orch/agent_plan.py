@@ -25,6 +25,7 @@ Three properties are checked, not assumed:
 """
 
 import json
+import re
 
 from . import allocate as allocate_mod
 from .agent import (MAX_OBSERVATION_CHARS, AgentResult, _action_from_reply,
@@ -142,8 +143,16 @@ class PlanTools(EvidenceTools):
                              "amount_usd": a["allocation_usd"]} for a in allocations],
             "unallocated_usd": unallocated,
         }
+        evidence = {}
+        for cand in candidates:
+            ids = list(cand.outcome_report_ids) + list(cand.secondary.get("report_ids", []))
+            if cand.ad_limit is not None:
+                ids.append(cand.ad_limit["limit"]["limit_id"])
+            evidence["%s|%s" % (cand.ad_id, cand.scope_id)] = ids
         return {
             "ranked_default": self.reference_plan["allocations"],
+            "default_evidence": {("%s|%s" % (row["ad"], row["scope"])): evidence.get(
+                "%s|%s" % (row["ad"], row["scope"]), []) for row in self.reference_plan["allocations"]},
             "unallocated_usd": unallocated,
             "budget_usd": self.case.get("budget_usd"),
             "note": "This is the rules' default, not your plan. Recommend your own split.",
@@ -313,6 +322,72 @@ class PlanTools(EvidenceTools):
                         "dollar, rounded down; net = (contribution - incentive) x projected - price",
                 "terms": rows}
 
+    def _is_option(self, cand):
+        """Fundable, and not a net_value booking that projects no gain."""
+        if not cand.fundable:
+            return False
+        if self.case.get("objective") == "net_value" and (cand.primary_value or 0) <= 0:
+            return False
+        return True
+
+    def _better_alternative(self, cand):
+        """A candidate that beats this one on the client's objective, or None."""
+        objective = self.case.get("objective")
+        best = None
+        for other in allocate_mod.build_candidates(self.dataset, self.case, self.as_of):
+            if not self._is_option(other) or (other.ad_id, other.scope_id) == (cand.ad_id, cand.scope_id):
+                continue
+            if objective == "cost_per_outcome":
+                score = other.primary_value if other.primary_value is not None else float("inf")
+                mine = cand.primary_value if cand.primary_value is not None else float("inf")
+                better = score < mine - 1e-9
+            elif objective == "max_confirmed_outcomes":
+                better = (other.outcomes or 0) > (cand.outcomes or 0)
+            else:
+                better = (other.primary_value or float("-inf")) > (cand.primary_value or float("-inf"))
+            if better and (best is None or other.ad_id < best.ad_id):
+                best = other
+        return best
+
+    @staticmethod
+    def _citable_for(cand):
+        """The sources that speak about this candidate: its reports and its term."""
+        ids = set(cand.outcome_report_ids or []) | set(cand.secondary.get("report_ids") or [])
+        if cand.ad_limit is not None:
+            ids.add(cand.ad_limit["limit"]["limit_id"])
+        return ids
+
+    def _cites(self, why, sources):
+        """True when the reason names one of these sources, and only ones held here."""
+        text = why or ""
+        for source in sources:
+            if not source or source not in self._sources:
+                continue
+            if re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(source), text):
+                return True
+        return False
+
+    def _source_backed(self, why, about=None, unallocated=None):
+        """True when the reason cites a source that actually constrains this choice.
+
+        An ad id or the case id is not a reason: those appear in the plan anyway.
+        A report about some other ad is not a reason either. And a report about
+        the right ad still does not excuse skipping it: a report is what makes an
+        ad fundable, not what makes it unaffordable. The one thing that can
+        excuse skipping a fundable ad, or leaving money unused, is the ad's own
+        spend limit, and only when that limit is what stops the money going there.
+        """
+        if about is None:
+            return self._cites(why, set(self._sources))
+        if about.ad_limit is None:
+            return False
+        limit_id = about.ad_limit["limit"]["limit_id"]
+        if not self._cites(why, {limit_id}):
+            return False
+        if unallocated is None:
+            return True
+        return float(about.ad_limit["cap"]) <= float(unallocated) + 0.005
+
     def _objective_reason(self, cand):
         """Why this candidate is the wrong choice for the client's objective, or None."""
         from . import terms as terms_mod
@@ -363,6 +438,14 @@ class PlanTools(EvidenceTools):
                       allocate_mod.build_candidates(self.dataset, self.case, self.as_of)}
         budget = allocate_mod._to_float(self.case.get("budget_usd")) or 0.0
         rows = plan if isinstance(plan, list) else []
+        # What the proposal asks for as a whole: funding the better ad as well is
+        # a spread, not a skip, so the skip rule judges the whole proposal.
+        proposed = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            proposed.add((str(row.get("ad") or row.get("ad_variant_id") or ""),
+                          str(row.get("scope") or row.get("scope_id") or "")))
         accepted, rejected = [], []
         spent = 0.0
         scope_left, ad_left = {}, {}
@@ -395,6 +478,18 @@ class PlanTools(EvidenceTools):
             if objective_reason:
                 rejected.append({"row": row, "reason": objective_reason})
                 continue
+            better = self._better_alternative(cand)
+            cap_explains = (better is not None and better.ad_limit is not None
+                            and float(better.ad_limit["cap"]) < amount
+                            and self._source_backed(why, about=better, unallocated=amount))
+            if (better is not None and (better.ad_id, better.scope_id) not in proposed
+                    and not cap_explains):
+                rejected.append({"row": row,
+                                 "reason": "%s in %s ranks better on %s; to fund this instead, "
+                                           "cite the source that justifies it in why"
+                                           % (better.ad_id, better.scope_id,
+                                              self.case.get("objective"))})
+                continue
             scope_cap = cand.scope.get("max_spend_usd")
             if scope_cap is not None:
                 scope_left.setdefault(scope, float(scope_cap))
@@ -417,6 +512,43 @@ class PlanTools(EvidenceTools):
                 ad_left[(scope, ad)] = round(ad_left[(scope, ad)] - amount, 2)
 
         unallocated = round(budget - spent, 2)
+        # A proposal that funds nothing is the same decision as leaving the whole
+        # budget unused, and it needs the same reason: if a fundable ad could take
+        # the money and nothing caps it, "commit nothing" is not a plan.
+        if not accepted and rows:
+            # Every row was refused. That is not a plan to commit: return the
+            # reasons and leave nothing accepted, so an empty plan cannot slip
+            # through the back door as "all rows rejected".
+            self.accepted_plan = None
+            return {"accepted": [], "rejected": rejected,
+                    "unallocated_usd": round(budget, 2), "budget_usd": budget,
+                    "note": "Nothing was accepted. Propose a split the rules allow."}
+        if not accepted and not rows:
+            left = self._leftover_room([])
+            if left is not None:
+                self.accepted_plan = None
+                return {"accepted": [], "rejected": [{"row": "nothing funded",
+                         "reason": "%s in %s is fundable and has room on %s; to fund "
+                                   "nothing, cite the limit that stops it"
+                                   % (left.ad_id, left.scope_id, self.case.get("objective"))}],
+                        "unallocated_usd": round(budget, 2), "budget_usd": budget,
+                        "note": "Nothing was accepted. Fund the placement that ranks best, "
+                                "or cite the limit that stops it."}
+        if unallocated > 0.005 and accepted:
+            # A limit caps how much can go to an ad; it never makes an available
+            # amount unusable. So leaving money unused while a fundable ad still
+            # has room is refused, whatever the reason says.
+            left = self._leftover_room(accepted)
+            if left is not None:
+                self.accepted_plan = None
+                return {"accepted": [], "rejected": [{"row": "unallocated %.2f" % unallocated,
+                         "reason": "%s in %s still has room and ranks best on %s; to leave that "
+                                   "budget unused, cite the source that justifies it in why"
+                                   % (left.ad_id, left.scope_id,
+                                      self.case.get("objective"))}],
+                        "unallocated_usd": round(budget, 2), "budget_usd": budget,
+                        "note": "Nothing was accepted. Propose again with a cited reason, or "
+                                "fund the candidate that ranks better."}
         self.accepted_plan = {"allocations": accepted, "unallocated_usd": unallocated,
                               "path": (why or "")[:300]}
         # A proposal that carries the notes is a complete finish: the agent commits
@@ -444,6 +576,39 @@ class PlanTools(EvidenceTools):
             "note": ("No rows accepted: the plan holds the whole budget." if not accepted
                      else "Finish with exactly these rows and this unallocated amount."),
         }
+
+    def _leftover_room(self, accepted):
+        """A fundable candidate that could still take money this plan leaves unused."""
+        funded = {}
+        for row in accepted or []:
+            funded[(row["ad"], row["scope"])] = funded.get((row["ad"], row["scope"]), 0.0) + row["amount_usd"]
+        objective = self.case.get("objective")
+        per_scope = {}
+        for (ad, scope), amount in funded.items():
+            per_scope[scope] = per_scope.get(scope, 0.0) + amount
+        best, best_key = None, None
+        for cand in allocate_mod.build_candidates(self.dataset, self.case, self.as_of):
+            if not self._is_option(cand):
+                continue
+            room = float("inf")
+            if cand.ad_limit is not None:
+                room = min(room, float(cand.ad_limit["cap"])
+                           - funded.get((cand.ad_id, cand.scope_id), 0.0))
+            scope_cap = cand.scope.get("max_spend_usd")
+            if scope_cap is not None:
+                room = min(room, float(scope_cap) - per_scope.get(cand.scope_id, 0.0))
+            if room <= 0.005:
+                continue
+            if objective == "max_confirmed_outcomes":
+                key = (-(cand.outcomes or 0), cand.ad_id, cand.scope_id)
+            elif objective == "cost_per_outcome":
+                key = (cand.primary_value if cand.primary_value is not None else float("inf"),
+                       cand.ad_id, cand.scope_id)
+            else:
+                key = (-(cand.primary_value or float("-inf")), cand.ad_id, cand.scope_id)
+            if best_key is None or key < best_key:
+                best, best_key = cand, key
+        return best
 
     def _reference(self):
         candidates = allocate_mod.build_candidates(self.dataset, self.case, self.as_of)
@@ -532,12 +697,14 @@ class PlanResult(AgentResult):
 class PlanLoop:
     """The evidence loop, with the campaign path decided inside it."""
 
-    def __init__(self, dataset, case, model, vision=None, max_steps=10, facts=None):
+    def __init__(self, dataset, case, model, vision=None, max_steps=10, facts=None,
+                 deadline=None):
         self.dataset = dataset
         self.case = case
         self.model = model
         self.tools = PlanTools(dataset, case, vision=vision)
         self.max_steps = max_steps
+        self.deadline = deadline
         self.facts = facts or {}
 
     # ------------------------------------------------------------------ run
@@ -555,6 +722,11 @@ class PlanLoop:
         import os as _os, sys as _sys, time as _time
         debug = bool(_os.environ.get("AGENT_DEBUG"))
         for step in range(1, self.max_steps + 1):
+            # A slow case must not block the ones after it: past its deadline the
+            # loop stops where it is and the case is recorded as a timeout.
+            if self.deadline is not None and _time.time() > self.deadline:
+                result.finish_reason = "case timeout"
+                break
             if debug:
                 print("  call %d start" % step, file=_sys.stderr, flush=True)
             _t0 = _time.time()
@@ -622,6 +794,11 @@ class PlanLoop:
                                  "One step left. Finish with the split propose_plan accepted."})
         else:
             result.finish_reason = "step limit reached"
+
+        if result.finish_reason == "case timeout":
+            # No forced-finish call either: the case is over, and the caller
+            # records it as a timeout rather than inventing a plan for it.
+            return result
 
         if final is None:
             messages.append({"role": "user", "content":
@@ -739,8 +916,10 @@ class ScriptedPlanModel:
 
     It reads the request, looks at the candidates, inspects the creative of the
     best candidate, asks for the ranked default, and then makes a choice a real
-    agent could make: concentrate the budget on the single candidate whose
-    creative matches the brief instead of following the default's two-way split.
+    agent could make. It commits the ranked default: under the current rules a
+    plan that leaves fundable money unused, or skips a better ad, is refused
+    unless the ad's own spend limit is what stops it, so a stand-in with no
+    evidence of its own has no legal reason to deviate.
     It commits that split through propose_plan and finishes with what the
     validator accepted.  It exists so the plumbing can be tested without a key;
     it is never presented as live evidence.
@@ -780,11 +959,18 @@ class ScriptedPlanModel:
                           "why": "inspect the creative of the ad the default would fund"})
         if step == 4:
             default = self._default(observations)
-            rows = default[:1]
+            rows = list(default)
+            self._last_plan = rows
+            ad = rows[0]["ad"] if rows else None
             return reply({"action": "tool", "tool": "propose_plan",
                           "args": {"plan": rows,
-                                   "why": "concentrate on the single best candidate instead of "
-                                          "splitting across two"}})
+                                   "why": "follow the ranked default and place the budget to the "
+                                          "caps; %s" % self._cite(observations, ad)}})
+        retry = self._retry_citation(observations)
+        if retry is not None:
+            rows, why = retry
+            return reply({"action": "tool", "tool": "propose_plan",
+                          "args": {"plan": rows, "why": why}})
         return reply({"action": "finish", **self._finish_payload(observations)})
 
     # ---------------------------------------------------------------- helpers
@@ -801,6 +987,54 @@ class ScriptedPlanModel:
     def _pairs(self, observations):
         return [(c.get("ad"), c.get("scope")) for c in self._candidates(observations)
                 if c.get("fundable")]
+
+    def _retry_citation(self, observations):
+        """Read the validator's rejection and cite the ad it named, as a model would.
+
+        The plan stays the same. What changes is the reason: it now names the
+        evidence about the ad the validator said had room or ranked better.
+        """
+        if not observations:
+            return None
+        text = observations[-1]
+        if '"accepted": []' not in text and '"accepted":[]' not in text:
+            return None
+        try:
+            payload = json.loads(text[len("OBSERVATION: "):])
+        except ValueError:
+            return None
+        reasons = " ".join(str(r.get("reason") or "") for r in payload.get("rejected") or [])
+        named = re.search(r"\b(ad_[0-9]+)\b", reasons)
+        if not named or not getattr(self, "_last_plan", None):
+            return None
+        cite = self._cite(observations, named.group(1))
+        if cite.startswith("no report"):
+            return None
+        return self._last_plan, ("keep this split; the ad the validator named is %s"
+                                 % cite)
+
+    def _cite(self, observations, ad):
+        """The report behind the ad this plan funds, so the reason names a source."""
+        for text in observations:
+            try:
+                payload = json.loads(text[len("OBSERVATION: "):])
+            except ValueError:
+                continue
+            if isinstance(payload, dict) and "default_evidence" in payload:
+                for key, ids in payload["default_evidence"].items():
+                    if key.split("|")[0] == ad and ids:
+                        return "evidence %s" % ids[0]
+        for cand in self._candidates(observations):
+            if cand.get("ad") != ad:
+                continue
+            evidence = cand.get("evidence") or {}
+            ids = list(evidence.get("outcome_reports") or []) + \
+                list(evidence.get("secondary_reports") or [])
+            if evidence.get("ad_limit_id"):
+                ids.append(evidence["ad_limit_id"])
+            if ids:
+                return "evidence %s" % ids[0]
+        return "no report in view"
 
     def _default(self, observations):
         for text in observations:

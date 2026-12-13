@@ -439,8 +439,18 @@ def rationale(case, candidates, allocations, unallocated, top, comparisons_out, 
         for allocation in allocations:
             cand = by_key.get((allocation["ad_variant_id"], allocation["scope"]["scope_id"]))
             region = (cand.scope.get("region") or cand.scope.get("country") or cand.scope_id) if cand else ""
-            placed.append("%s in %s ($%s)" % (allocation["ad_variant_id"], region,
-                                              _fmt(allocation["allocation_usd"])))
+            # Each funded placement carries its own deciding numbers, not just the
+            # lead one: what it costs per outcome (or what it returns), and the
+            # protected metric it had to clear.
+            detail = ""
+            if cand is not None:
+                detail = ", %s" % _objective_phrase(case["objective"], cand)
+                value = cand.secondary.get("value")
+                if value is not None and limit is not None:
+                    detail += ", %s at %s against a %s limit" % (
+                        secondary, _fmt(value) + "%", _fmt(limit) + "%")
+            placed.append("%s in %s ($%s%s)" % (allocation["ad_variant_id"], region,
+                                                _fmt(allocation["allocation_usd"]), detail))
         parts.append("Book %s." % ", ".join(placed))
         if top is not None:
             region = top.scope.get("region") or top.scope.get("country") or top.scope_id
@@ -555,10 +565,16 @@ def _limit_of(case):
 
 
 def _fmt(value):
+    """Format a number the way a reader would quote it: two decimals, no padding.
+
+    ``%g`` keeps six significant digits, which silently turned 10023.72 into
+    "10023.7" in the rationale, so the deciding number no longer matched the row.
+    """
     if value is None:
         return "n/a"
     if isinstance(value, float):
-        return ("%g" % value)
+        text = ("%.2f" % value).rstrip("0").rstrip(".")
+        return text if text not in ("", "-") else "0"
     return str(value)
 
 

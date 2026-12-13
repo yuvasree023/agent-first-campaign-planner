@@ -66,6 +66,10 @@ class ModelReply:
         self.tool_calls = tool_calls or []
 
 
+class QuotaExhausted(RuntimeError):
+    """The provider's daily allowance is gone: stop, do not retry."""
+
+
 class OpenAICompatModel:
     """Chat-completions client for any OpenAI-compatible endpoint."""
 
@@ -73,7 +77,8 @@ class OpenAICompatModel:
     # Python user agent with a 403. A plain browser string is accepted.
     USER_AGENT = "Mozilla/5.0 (compatible; orchestrate-agent/1.0)"
 
-    def __init__(self, base_url, model, api_key, timeout=45, temperature=0.2, max_tokens=400):
+    def __init__(self, base_url, model, api_key, timeout=45, temperature=0.2, max_tokens=400,
+                 min_interval=0.0):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -87,6 +92,9 @@ class OpenAICompatModel:
         self.completion_tokens = 0
         self.last_error = None
         self.rate_limit_waits = 0
+        self.quota_exhausted = False
+        self.min_interval = float(min_interval or 0.0)
+        self._last_call = 0.0
 
     def chat(self, messages, images=None, tools=None):
         import urllib.error
@@ -111,6 +119,11 @@ class OpenAICompatModel:
                      "Authorization": "Bearer " + self.api_key},
             method="POST")
         for attempt in range(1, 7):
+            if self.min_interval:
+                wait = self.min_interval - (time.time() - self._last_call)
+                if wait > 0:
+                    time.sleep(wait)
+            self._last_call = time.time()
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     payload = json.loads(response.read().decode("utf-8"))
@@ -124,8 +137,19 @@ class OpenAICompatModel:
             except urllib.error.HTTPError as exc:
                 detail = exc.read()[:400].decode("utf-8", "replace")
                 self.last_error = "HTTP %s: %s" % (exc.code, detail[:300])
-                daily = "per day" in detail.lower() or "tpd" in detail.lower()
-                if exc.code in (429, 503) and attempt < 6 and not daily:
+                lowered = detail.lower()
+                # A per-minute cap clears by itself; a per-day cap does not. The
+                # message carries the limit, so read it instead of guessing.
+                limits = [int(n) for n in re.findall(r"limit:\s*([0-9]+)", detail)]
+                per_minute = "per minute" in lowered or any(n <= 60 for n in limits)
+                daily = any(marker in lowered for marker in
+                            ("per day", "per_day", "tpd")) or (
+                                exc.code == 429 and not per_minute and bool(limits))
+                if exc.code == 429 and daily:
+                    # Retrying a daily cap just burns the clock: fail fast.
+                    self.quota_exhausted = True
+                    raise QuotaExhausted(self.last_error)
+                if exc.code in (429, 503) and attempt < 6:
                     self.rate_limit_waits += 1
                     time.sleep(_retry_delay(detail, attempt))
                     continue

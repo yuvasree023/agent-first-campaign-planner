@@ -4,12 +4,19 @@ One plan per marketing request: which ad variants to fund, in which placement, f
 much, the metric evidence behind each booking, the completed or proposed comparison, the
 creative note when the request asks for one, the source rows, and a short rationale.
 
-The model chooses the plan. It reads the request, decides which evidence to inspect, states
-the terms it read, and commits a budget split through a tool. Python holds the client's
+This README describes the agent-first entry point, ``code/agent_first.py``, which is the
+experimental path: the model chooses the plan. It reads the request, decides which evidence
+to inspect, states the terms it read, and commits a budget split through a tool. Python holds the client's
 rules and checks every part of that split: the `as_of` cutoff, eligibility, the protected
 metric, the placement cap, the ad cap, the budget, and the client's objective. A split the
 model never commits, or one that does not match what the validator accepted, is replaced by
 the deterministic plan and marked as a fallback.
+
+Measured on 37 live sample requests, that path reproduced the deterministic plan on 34 of
+37 rows, needed a fallback on 8, and produced one allocation the evaluator flags as worse
+than the rules'. The recommended path is therefore the opposite split of duties: the rules
+decide the allocation and the model reads the terms and writes a checked explanation, which
+is what ``code/agent_main.py`` does.
 
 ## Setup
 

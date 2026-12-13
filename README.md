@@ -34,10 +34,18 @@ once code has verified it.
 - `code/evaluation/main.py` - the evaluator, which re-derives each plan and writes
   `evaluation.md` and `usage_report.md`
 - `code/tests/` - the suite, run with `python3 -m unittest discover -s code/tests`.
-  With `dataset/` supplied that is 78 tests: 77 pass and 1 skips. In a plain clone of
-  this repository, where `dataset/` is not present, the same command runs 22 and
-  skips 56 with a clear message. The 22 that run need no client data: 19 of them build
+  With `dataset/` supplied that is 82 tests: 81 pass and 1 skips. In a plain clone of
+  this repository, where `dataset/` is not present, the same command runs 26 and
+  skips 56 with a clear message. The 26 that run need no client data: 23 of them build
   a small synthetic dataset in a temporary directory and check the rules on it.
+
+## Two-minute demo
+
+    python3 demo/run_demo.py
+
+No API key, no network and no supplied data: it builds a small synthetic dataset,
+prints the allocation the rules choose with its explanation and the numbers behind
+it, then shows a proposal that breaks a rule and the exact reason it is refused.
 
 ## Which path to use
 

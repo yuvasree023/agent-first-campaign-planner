@@ -43,9 +43,9 @@ repository.
 - `agent_first.py` - the runner, with per-case traces
 - `evaluation/main.py` - the evaluator: it re-derives each plan and writes
   `evaluation.md` and `usage_report.md`
-- `tests/` - the suite: `python3 -m unittest discover -s code/tests`. 78 tests with
-  `dataset/` supplied (77 pass, 1 skip); 22 run and 56 skip without it, and
-  `tests/fixtures.py` builds the synthetic dataset the 19 fixture tests use.
+- `tests/` - the suite: `python3 -m unittest discover -s code/tests`. 82 tests with
+  `dataset/` supplied (81 pass, 1 skip); 26 run and 56 skip without it, and
+  `tests/fixtures.py` builds the synthetic dataset the 23 fixture tests use.
 
 ## Evidence status
 

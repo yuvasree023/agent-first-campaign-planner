@@ -21,6 +21,8 @@ import os
 import sqlite3
 from collections import defaultdict
 
+from . import terms
+
 TABLES = [
     "ads",
     "case_scopes",
@@ -150,7 +152,16 @@ class Dataset:
         cap = limit["max_spend_usd"]
         if cap is None:
             cap = float(limit["remaining_capacity"])
-        return {"cap": float(cap), "limit": limit}
+        # A later row can revise the cap without restating the economics. When it
+        # does, the signed contribution from the most recent row that states one
+        # still governs: cutting a cap does not retract the term behind it.
+        term_limit = limit
+        if terms.contribution_from_reason(limit.get("reason")) is None:
+            for row in reversed(rows[:-1]):
+                if terms.contribution_from_reason(row.get("reason")) is not None:
+                    term_limit = row
+                    break
+        return {"cap": float(cap), "limit": limit, "term_limit": term_limit}
 
 
 def _read_csv(path):

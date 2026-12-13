@@ -39,7 +39,7 @@ def terms_for_candidate(cand):
     """The contribution term that applies to one candidate, with its source id."""
     if cand.ad_limit is None:
         return None
-    limit = cand.ad_limit["limit"]
+    limit = cand.ad_limit.get("term_limit") or cand.ad_limit["limit"]
     contribution = contribution_from_reason(limit.get("reason"))
     if contribution is None:
         return None

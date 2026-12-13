@@ -47,8 +47,8 @@ terms. A refused claim comes back with the reason and changes nothing.
 
 - Offline, final revision: the deterministic path and the agent path both pass 500 of 500
   rows under the evaluator; the agent path writes its own `output.csv`. The suite is
-  `python3 -m unittest discover -s code/tests`: 78 tests with `dataset/` supplied (77
-  pass, 1 skip), and 22 run and 56 skip in a clone without it. The 37 worked samples
+  `python3 -m unittest discover -s code/tests`: 82 tests with `dataset/` supplied (81
+  pass, 1 skip), and 26 run and 56 skip in a clone without it. The 37 worked samples
   match on allocations and unallocated amounts.
 - Live, in two passes, with the plan fixed to the rules' plan unless one cited change beats
   it: on the 37 sample requests, both passes produced allocations identical to the rules'

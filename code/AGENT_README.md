@@ -46,9 +46,19 @@ terms. A refused claim comes back with the reason and changes nothing.
 ## What has actually been run
 
 - Offline, final revision: the deterministic path and the agent path both pass 500 of 500
-  rows under the evaluator; the agent path writes its own `output.csv`. 41 tests pass. The
-  37 worked samples match on allocations and unallocated amounts.
-- Live: six held-out cases with a free-tier model, five in one run and case 59 in another,
+  rows under the evaluator; the agent path writes its own `output.csv`. The suite is
+  `python3 -m unittest discover -s code/tests`: 78 tests with `dataset/` supplied (77
+  pass, 1 skip), and 22 run and 56 skip in a clone without it. The 37 worked samples
+  match on allocations and unallocated amounts.
+- Live, in two passes, with the plan fixed to the rules' plan unless one cited change beats
+  it: on the 37 sample requests, both passes produced allocations identical to the rules'
+  plan in 37 of 37 rows. Pass one passed the evaluator 37 of 37. Pass two passed 36 of 37:
+  the one failure was the model's sentence, which named an ad the row does not fund, and the
+  pre-write check now refuses exactly that. The model wrote the note on 21 rows and the rules' template on 16; every
+  fallback keeps the rules' allocation. That pass cost 163 model calls and 550,165
+  prompt tokens, against 276 calls and 1,050,562 prompt tokens for the earlier revision
+  on the same requests.
+- Live, earlier revision: six held-out cases with a free-tier model, five in one run and case 59 in another,
   all six plans from the model with no fallback. Those closed on an earlier revision than
   the final validator change, which is covered by offline regressions instead.
 - Vision: exercised directly against a video creative - four frames, product and on-screen
@@ -60,7 +70,7 @@ terms. A refused claim comes back with the reason and changes nothing.
 ```bash
 python3 agent_first.py --sample --provider scripted              # offline, no key
 python3 agent_first.py --provider scripted --out out.csv         # full batch, offline
-LLM_API_KEY=... python3 agent_first.py --cases case_59 --provider gemini --out out.csv
+LLM_API_KEY=... python3 agent_first.py --cases <case id> --provider gemini --out out.csv
 python3 evaluation/main.py out.csv                               # writes evaluation.md
                                                                  # and usage_report.md
 ```

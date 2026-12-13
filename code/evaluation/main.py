@@ -190,6 +190,9 @@ def check_case(dataset, case, plan):
     if not plan.get("rationale", "").strip():
         problems.append("empty rationale")
 
+    # --- a net_value row has to use the contribution term it decided on
+    problems.extend(_check_net_value_terms(dataset, case, reported, as_of))
+
     # --- the rationale has to agree with the row it sits on
     from evaluation.rationale_check import check_row as check_rationale
     problems.extend(check_rationale(plan))
@@ -327,6 +330,46 @@ def _rebuild_candidates(dataset, case):
                     "fundable": fundable, "key": key})
     out.sort(key=lambda c: (c["key"], c["scope"], c["ad"]))
     return out
+
+
+def _check_net_value_terms(dataset, case, reported, as_of):
+    """A net_value row has to use the signed contribution term, not zero.
+
+    The planner chose the booking on a contribution per order taken from an
+    ad-limit row. If the metric row reports a net value computed as if that
+    contribution were zero, the allocation and its own numbers disagree. This
+    rebuilds the projection from the raw rows and compares.
+    """
+    problems = []
+    if case.get("objective") != "net_value":
+        return problems
+    price = float(case.get("budget_usd") or 0)
+    incentive = float(case.get("incentive_cost_usd") or 0)
+    for (ad_id, scope_id), entry in reported.items():
+        limits = [r for r in dataset.limits_by_scope.get(scope_id, [])
+                  if r["ad_id"] == ad_id and r["reported_on"] <= as_of
+                  and r["effective_on"] <= as_of]
+        if not limits:
+            continue
+        limits.sort(key=lambda r: (r["effective_on"], r["reported_on"], r["limit_id"]))
+        reason = limits[-1].get("reason") or ""
+        match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:usd\s*)?per (?:qualifying )?order",
+                          reason, re.I)
+        if not match:
+            continue
+        contribution = float(match.group(1))
+        spend = entry.get("spend_usd")
+        outcomes = entry.get("qualifying_outcomes")
+        primary = (entry.get("primary") or {}).get("value")
+        if not spend or outcomes is None or primary is None:
+            continue
+        projected = int((price * (float(outcomes) / float(spend))) // 1)
+        expected = round((contribution - incentive) * projected - price, 2)
+        if abs(float(primary) - expected) > 0.02:
+            problems.append(
+                "net value for %s/%s is %.2f but the contribution term of %.2f per order "
+                "projects %.2f" % (ad_id, scope_id, float(primary), contribution, expected))
+    return problems
 
 
 def _check_allocation_quality(dataset, case, allocations, unallocated, rationale, as_of):

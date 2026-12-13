@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CODE = os.path.dirname(HERE)
 ROOT = os.path.dirname(CODE)
 sys.path.insert(0, CODE)
+from support import needs_dataset, require_dataset  # noqa: E402
 
 import agent_main                                        # noqa: E402
 from hr_orch import allocate, metrics                    # noqa: E402
@@ -79,9 +80,11 @@ class _MockProvider:
         self.server.server_close()
 
 
+@needs_dataset
 class AgentLoopTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.case = next(c for c in cls.dataset.sample_requests if c["case_id"] == "case_01")
         cls.plan = agent_main.deterministic_plan(cls.dataset, cls.case)
@@ -252,9 +255,11 @@ class AgentLoopTest(unittest.TestCase):
         self.assertEqual(plan["rationale"], baseline["rationale"])
 
 
+@needs_dataset
 class VisionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
 
     def test_image_and_video_descriptions_are_cached(self):
@@ -290,11 +295,13 @@ class VisionTest(unittest.TestCase):
         self.assertIsNone(Vision(None, DATASET, "/tmp").describe(self.dataset.ad_by_id["ad_13"]))
 
 
+@needs_dataset
 class AllocationInvarianceTest(unittest.TestCase):
     """The agent may reword a plan; it may never move a dollar."""
 
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.cases = cls.dataset.sample_requests
 

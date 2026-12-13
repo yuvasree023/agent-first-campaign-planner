@@ -26,7 +26,7 @@ an OpenAI-compatible endpoint and a key; the offline paths need neither.
 ```bash
 python3 code/agent_first.py --sample --provider scripted        # offline, no key
 python3 code/agent_first.py --provider scripted --out out.csv   # full batch, offline
-LLM_API_KEY=... python3 code/agent_first.py --cases case_59 --provider gemini --out out.csv
+LLM_API_KEY=... python3 code/agent_first.py --cases <case id> --provider gemini --out out.csv
 ```
 
 The run needs the supplied `dataset/` directory in place, unchanged. It is not part of this
@@ -43,7 +43,9 @@ repository.
 - `agent_first.py` - the runner, with per-case traces
 - `evaluation/main.py` - the evaluator: it re-derives each plan and writes
   `evaluation.md` and `usage_report.md`
-- `tests/` - 41 tests
+- `tests/` - the suite: `python3 -m unittest discover -s code/tests`. 78 tests with
+  `dataset/` supplied (77 pass, 1 skip); 22 run and 56 skip without it, and
+  `tests/fixtures.py` builds the synthetic dataset the 19 fixture tests use.
 
 ## Evidence status
 

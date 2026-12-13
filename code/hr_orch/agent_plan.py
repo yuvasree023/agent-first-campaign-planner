@@ -28,14 +28,16 @@ import json
 import re
 
 from . import allocate as allocate_mod
+from . import explain
 from .agent import (MAX_OBSERVATION_CHARS, AgentResult, _action_from_reply,
                     _compact, _extract_json, _tool_schema, validate_notes)
 from .agent_tools import EvidenceTools
 
 
-PLAN_SYSTEM_PROMPT = """You are the planning agent for a marketing agency. You decide the
-campaign path: which ads to fund, in which placement, how the budget splits, or whether to
-hold it. Python holds the client's rules; it does not choose for you.
+PLAN_SYSTEM_PROMPT = """You are the planning agent for a marketing agency. Python has
+already computed the plan the client's rules produce, and you are given it in full. Keep it,
+or propose exactly one change to it that a source you inspected justifies. You cannot
+rebuild the plan from scratch, and a change with no cited source is refused.
 
 One JSON object per turn, nothing else.
 
@@ -61,7 +63,10 @@ Every claim is checked against its own source. Then propose_plan. If propose_pla
 included path, focus_ad, element, proposed_change and justification in that same call, the run
 is complete and you do not need a separate finish. Otherwise finish with exactly what it accepted. You
 may inspect one creative in between. You cannot add a candidate, raise a limit, move a cutoff or
-change an amount; propose_plan applies the rules. An ad whose evidence you have not seen cannot
+change an amount; propose_plan applies the rules. One change at most: a single ad swapped
+for another in one placement, or one amount changed, and the why must cite the report or
+limit id that justifies it. If propose_plan refuses twice, the rules' plan is used and your
+change is dropped. An ad whose evidence you have not seen cannot
 be funded. Cite only numbers that appear in a tool result. Two sentences for the justification.
 """
 
@@ -534,6 +539,39 @@ class PlanTools(EvidenceTools):
                         "unallocated_usd": round(budget, 2), "budget_usd": budget,
                         "note": "Nothing was accepted. Fund the placement that ranks best, "
                                 "or cite the limit that stops it."}
+        # ---- baseline first: keep the rules' plan, or make one cited change to it
+        reference = self.reference_plan or self._reference()
+        reference_rows = {(r["ad"], r["scope"]): round(float(r["amount_usd"]), 2)
+                          for r in reference["allocations"]}
+        proposed_rows = {(r["ad"], r["scope"]): round(float(r["amount_usd"]), 2)
+                         for r in accepted}
+        added = set(proposed_rows) - set(reference_rows)
+        removed = set(reference_rows) - set(proposed_rows)
+        moved = {key for key in set(proposed_rows) & set(reference_rows)
+                 if abs(proposed_rows[key] - reference_rows[key]) > 0.005}
+        edits = max(len(added), len(removed)) + len(moved)
+        if edits > 1:
+            reason = ("the rules' plan is %s; your proposal changes %d rows. Propose at most "
+                      "one change to it." % (self._plan_text(reference), edits))
+            self.accepted_plan = None
+            self._record_rejection(rows, why, reason)
+            return {"accepted": [], "rejected": rejected + [{"row": "the whole proposal",
+                                                             "reason": reason}],
+                    "unallocated_usd": round(budget, 2), "budget_usd": budget,
+                    "note": "Nothing was accepted. Keep the rules' plan, or change one row."}
+        if edits == 1:
+            touched = [candidates[key] for key in (added | removed | moved) if key in candidates]
+            if not any(self._cites(why, self._citable_for(cand)) for cand in touched):
+                sources = sorted({sid for cand in touched for sid in self._citable_for(cand)})
+                reason = ("changing the rules' plan needs the source that justifies it; cite "
+                          "one of: %s" % (", ".join(sources) or
+                                          "no report or limit is on record for this placement"))
+                self.accepted_plan = None
+                self._record_rejection(rows, why, reason)
+                return {"accepted": [], "rejected": rejected + [{"row": "the one change",
+                                                                 "reason": reason}],
+                        "unallocated_usd": round(budget, 2), "budget_usd": budget,
+                        "note": "Nothing was accepted. Cite the source, or keep the rules' plan."}
         if unallocated > 0.005 and accepted:
             # A limit caps how much can go to an ad; it never makes an available
             # amount unusable. So leaving money unused while a fundable ad still
@@ -576,6 +614,21 @@ class PlanTools(EvidenceTools):
             "note": ("No rows accepted: the plan holds the whole budget." if not accepted
                      else "Finish with exactly these rows and this unallocated amount."),
         }
+
+    @staticmethod
+    def _plan_text(reference):
+        """A plan written out as one line, for a rejection message."""
+        rows = reference.get("allocations") or []
+        if not rows:
+            return "fund nothing and hold the whole budget"
+        return "; ".join("%s in %s for %.2f" % (r["ad"], r["scope"], r["amount_usd"])
+                         for r in rows)
+
+    def _record_rejection(self, rows, why, reason):
+        """Keep a refused proposal in the run's own record, not only in the chat."""
+        self.plan_calls.append({"proposed": len(rows), "accepted": 0, "rejected": len(rows),
+                                "unallocated_usd": None, "why": (why or "")[:200],
+                                "differs_from_default": True, "violation": reason[:300]})
 
     def _leftover_room(self, accepted):
         """A fundable candidate that could still take money this plan leaves unused."""
@@ -719,6 +772,7 @@ class PlanLoop:
                     {"role": "user", "content": self._task_message()}]
         tool_schema = _tool_schema(self.tools.menu())
         final = None
+        plan_rejections = 0
         import os as _os, sys as _sys, time as _time
         debug = bool(_os.environ.get("AGENT_DEBUG"))
         for step in range(1, self.max_steps + 1):
@@ -784,11 +838,19 @@ class PlanLoop:
                 break
             if tool_name == "propose_plan" and isinstance(observation, dict) \
                     and observation.get("rejected"):
+                plan_rejections += 1
                 reasons = "; ".join(r.get("reason", "") for r in observation["rejected"])
+                result.steps.append({"step": step, "action": "plan_rejected",
+                                     "errors": [r.get("reason", "") for r in observation["rejected"]]})
+                if plan_rejections >= 2:
+                    # One retry, and this was the second refusal: the rules' plan
+                    # stands and the loop stops instead of burning the step budget.
+                    result.finish_reason = "plan rejected twice"
+                    break
                 messages.append({"role": "user", "content":
-                                 "Those rows were not accepted: %s. Inspect what is missing, "
-                                 "then call propose_plan again with a split that can be funded."
-                                 % reasons})
+                                 "Not accepted: %s. This is your one retry. The rules' plan is "
+                                 "%s; keep it, or change one row and cite the source that "
+                                 "justifies the change." % (reasons, self._baseline_text())})
             if step == self.max_steps - 1:
                 messages.append({"role": "user", "content":
                                  "One step left. Finish with the split propose_plan accepted."})
@@ -800,7 +862,7 @@ class PlanLoop:
             # records it as a timeout rather than inventing a plan for it.
             return result
 
-        if final is None:
+        if final is None and result.finish_reason != "plan rejected twice":
             messages.append({"role": "user", "content":
                              "Stop inspecting. Reply with the finish JSON object now, using the "
                              "split propose_plan accepted."})
@@ -823,7 +885,10 @@ class PlanLoop:
                            "unallocated_usd": fallback["unallocated_usd"]}
             result.plan_source = "fallback"
             result.fallback = True
-            result.finish_reason = result.finish_reason or "no plan proposed by the agent"
+            if result.finish_reason in ("unknown", "", None):
+                # The model finished without ever committing a split. Say that,
+                # rather than leaving the default "unknown" in the record.
+                result.finish_reason = "no plan proposed by the agent"
             return result
 
         errors = validate_plan(final, self.tools) if final else ["no finish action"]
@@ -870,10 +935,23 @@ class PlanLoop:
                    case.get("budget_usd"), case.get("objective"),
                    case.get("secondary_metric"), case.get("secondary_operator"),
                    case.get("secondary_limit_pct"), case.get("question"))
-                + "\n\nWork fast: call overview, then call propose_plan with the split you "
-                  "recommend, then finish with exactly what it accepted. You may inspect one "
-                  "creative or comparison first if it could change your choice. An ad whose "
-                  "evidence you have not seen cannot be funded.")
+                + "\n\nThe rules' plan, computed from the same evidence:\n%s\n\n"
+                  "Keep that plan, or propose exactly one change to it and cite the source "
+                  "that justifies the change. Work fast: call overview, then propose_plan, "
+                  "then finish with exactly what it accepted. You may inspect one creative or "
+                  "comparison first if it could change your choice. An ad whose evidence you "
+                  "have not seen cannot be funded." % self._baseline_text())
+
+    def _baseline_text(self):
+        """The rules' plan, written out for the model to keep or change by one edit."""
+        reference = self.tools.reference_plan or self.tools._reference()
+        rows = reference["allocations"]
+        if not rows:
+            body = "fund nothing; hold the whole budget"
+        else:
+            body = "; ".join("%s in %s for %.2f" % (r["ad"], r["scope"], r["amount_usd"])
+                             for r in rows)
+        return "%s. Unallocated: %.2f." % (body, reference["unallocated_usd"])
 
     def _facts(self):
         """The numbers a written note may cite: the case, the candidates, the accepted split.
@@ -890,6 +968,10 @@ class PlanLoop:
                           cand.outcomes, cand.ad_limit["cap"] if cand.ad_limit else None):
                 if value is not None:
                     numbers.add(float(value))
+            if cand.spend and cand.primary_value is not None:
+                # "so many dollars of net value per dollar of spend" is a figure a
+                # note may state, so it has to be checkable.
+                numbers.add(round(float(cand.primary_value) / float(cand.spend), 2))
         accepted = (self.tools.accepted_plan or {}).get("allocations") or []
         for row in accepted:
             numbers.add(float(row["amount_usd"]))
@@ -897,8 +979,11 @@ class PlanLoop:
         numbers.add(round(float((self.tools.accepted_plan or {}).get("unallocated_usd") or 0), 2))
         for count in (len(candidates), len(accepted)):
             numbers.add(float(count))
-        return {"numbers": numbers, "funded": {(row["ad"], row["scope"]): row["amount_usd"]
-                                               for row in accepted},
+        return {"numbers": numbers,
+                "unallocated": round(float((self.tools.accepted_plan or {}).get(
+                    "unallocated_usd") or 0), 2),
+                "funded": {(row["ad"], row["scope"]): row["amount_usd"]
+                           for row in accepted},
                 "ad_ids": {c.ad_id for c in candidates},
                 "scope_ids": {c.scope_id for c in candidates}}
 
@@ -909,6 +994,28 @@ class PlanLoop:
         result.justification = action.get("justification")
         result.risk = action.get("risk") or ""
         result.validation_errors = validate_notes(result, self.facts or self._facts())
+        if result.justification:
+            # The evaluator's own rationale rules, run before the row is written:
+            # a note that names an ad this row does not fund, or that leaves out
+            # the protected limit it had to clear, is refused here rather than
+            # discovered afterwards.
+            result.validation_errors.extend(self._note_problems(result.justification))
+
+    def _note_problems(self, text):
+        from evaluation.rationale_check import check_row
+        plan = self.tools.accepted_plan or {}
+        accepted = plan.get("allocations") or []
+        candidates = allocate_mod.build_candidates(self.dataset, self.case, self.case["as_of"])
+        row = {
+            "allocations_json": json.dumps([
+                {"ad_variant_id": r["ad"], "scope": {"scope_id": r["scope"]},
+                 "allocation_usd": r["amount_usd"]} for r in accepted]),
+            "decision_metrics_json": json.dumps(
+                explain.decision_metrics(candidates, self.case["objective"])),
+            "unallocated_budget_usd": plan.get("unallocated_usd"),
+            "rationale": text,
+        }
+        return check_row(row)
 
 
 class ScriptedPlanModel:

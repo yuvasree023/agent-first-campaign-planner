@@ -113,6 +113,32 @@ def row_from_agent(dataset, case, result):
     }
 
 
+def _provenance_line(out_path, record):
+    """Write who chose this row and why it fell back, next to the output.
+
+    The per-case stderr line is the only place this used to live, and a live
+    pass is often read from a file later, when the terminal output is gone. This
+    keeps the same facts in a sidecar that travels with the CSV: who chose the
+    row, how the case finished, and the exact reason a proposal was refused.
+    """
+    if not out_path:
+        return
+    calls = record.get("plan_calls") or []
+    line = {
+        "case_id": record["case_id"],
+        "plan_source": record.get("plan_source"),
+        "finish_reason": record.get("finish_reason"),
+        "differs_from_default": record.get("differs_from_default"),
+        "evidence_informed": record.get("evidence_informed"),
+        "plan_calls": len(calls),
+        "violations": [c.get("violation") for c in calls if c.get("violation")],
+        "steps": len((record.get("trace") or {}).get("steps") or []),
+    }
+    path = out_path + ".provenance.jsonl"
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(line) + "\n")
+
+
 def _merge_csv(path, part_path):
     """Fold a part file into the output, keeping every field's text as written.
 
@@ -250,6 +276,7 @@ def run(cases, dataset_dir, provider="scripted", trace_dir=None, max_steps=10,
             writer.write_output(out_path, rows)
         _usage_ledger(out_path, case["case_id"], model, time.time() - case_started,
                       before=case_before)
+        _provenance_line(out_path, record)
         if timed_out:
             with open(_ledger_path(out_path or "agent", ".timeouts.jsonl"), "a",
                       encoding="utf-8") as fh:

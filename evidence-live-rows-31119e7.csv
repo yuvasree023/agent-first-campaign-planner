@@ -1,0 +1,75 @@
+pass,row_key,who_chose_the_row,how_the_case_finished,allocation_matches_rules,evaluator_verdict,refusals_recorded
+pass_1,row_01,rules,plan rejected twice,yes,PASS,2
+pass_1,row_02,rules,plan rejected twice,yes,PASS,2
+pass_1,row_03,model,finished,yes,PASS,0
+pass_1,row_04,model,finished,yes,PASS,0
+pass_1,row_05,rules,forced finish after step limit,yes,PASS,0
+pass_1,row_06,model,finished,yes,PASS,0
+pass_1,row_07,model,finished,yes,PASS,0
+pass_1,row_08,model,finished,yes,PASS,0
+pass_1,row_09,rules,plan rejected twice,yes,PASS,2
+pass_1,row_10,rules,no plan proposed by the agent,yes,PASS,1
+pass_1,row_11,model,finished,yes,PASS,1
+pass_1,row_12,rules,plan rejected twice,yes,PASS,1
+pass_1,row_13,rules,no plan proposed by the agent,yes,PASS,0
+pass_1,row_14,model,finished,yes,PASS,0
+pass_1,row_15,model,finished,yes,PASS,0
+pass_1,row_16,rules,plan rejected twice,yes,PASS,2
+pass_1,row_17,model,finished,yes,PASS,0
+pass_1,row_18,rules,plan rejected twice,yes,PASS,1
+pass_1,row_19,rules,no plan proposed by the agent,yes,PASS,0
+pass_1,row_20,model,finished,yes,PASS,0
+pass_1,row_21,rules,plan rejected twice,yes,PASS,2
+pass_1,row_22,rules,no plan proposed by the agent,yes,PASS,1
+pass_1,row_23,model,finished,yes,PASS,0
+pass_1,row_24,model,finished,yes,PASS,0
+pass_1,row_25,model,finished,yes,PASS,0
+pass_1,row_26,rules,plan rejected twice,yes,PASS,1
+pass_1,row_27,model,finished,yes,PASS,0
+pass_1,row_28,rules,no plan proposed by the agent,yes,PASS,0
+pass_1,row_29,model,finished,yes,PASS,0
+pass_1,row_30,model,finished,yes,PASS,0
+pass_1,row_31,rules,no plan proposed by the agent,yes,PASS,0
+pass_1,row_32,model,finished,yes,PASS,0
+pass_1,row_33,model,finished,yes,PASS,0
+pass_1,row_34,rules,no plan proposed by the agent,yes,PASS,0
+pass_1,row_35,model,finished,yes,PASS,0
+pass_1,row_36,model,finished,yes,PASS,0
+pass_1,row_37,model,finished,yes,PASS,0
+pass_3,row_01,model,finished,yes,PASS,1
+pass_3,row_02,rules,plan rejected twice,yes,PASS,1
+pass_3,row_03,model,finished,yes,PASS,0
+pass_3,row_04,rules,plan rejected twice,yes,PASS,0
+pass_3,row_05,model,finished,yes,PASS,0
+pass_3,row_06,model,finished,yes,PASS,0
+pass_3,row_07,model,finished,yes,PASS,0
+pass_3,row_08,model,finished,yes,PASS,0
+pass_3,row_09,rules,plan rejected twice,yes,PASS,2
+pass_3,row_10,model,finished,yes,PASS,0
+pass_3,row_11,rules,no plan proposed by the agent,yes,PASS,0
+pass_3,row_12,rules,plan rejected twice,yes,PASS,2
+pass_3,row_13,rules,no plan proposed by the agent,yes,PASS,0
+pass_3,row_14,rules,plan rejected twice,yes,PASS,2
+pass_3,row_15,model,finished,yes,PASS,0
+pass_3,row_16,rules,plan rejected twice,yes,PASS,1
+pass_3,row_17,model,finished,yes,PASS,0
+pass_3,row_18,rules,plan rejected twice,yes,PASS,2
+pass_3,row_19,rules,no plan proposed by the agent,yes,PASS,0
+pass_3,row_20,rules,plan rejected twice,yes,PASS,2
+pass_3,row_21,model,finished,yes,PASS,0
+pass_3,row_22,model,finished,yes,PASS,0
+pass_3,row_23,rules,plan rejected twice,yes,PASS,0
+pass_3,row_24,model,finished,yes,PASS,0
+pass_3,row_25,model,finished,yes,PASS,0
+pass_3,row_26,rules,plan rejected twice,yes,PASS,2
+pass_3,row_27,model,finished,yes,PASS,0
+pass_3,row_28,rules,plan rejected twice,yes,PASS,1
+pass_3,row_29,rules,no plan proposed by the agent,yes,PASS,0
+pass_3,row_30,model,finished,yes,PASS,0
+pass_3,row_31,model,finished,yes,PASS,0
+pass_3,row_32,model,finished,yes,REVIEW,0
+pass_3,row_33,model,finished,yes,PASS,0
+pass_3,row_34,rules,no plan proposed by the agent,yes,PASS,0
+pass_3,row_35,model,finished,yes,PASS,0
+pass_3,row_36,model,finished,yes,PASS,0
+pass_3,row_37,model,finished,yes,PASS,0

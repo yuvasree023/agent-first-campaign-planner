@@ -33,7 +33,11 @@ once code has verified it.
 - `code/agent_first.py` - the runner: one case or many, offline stand-in or a live model
 - `code/evaluation/main.py` - the evaluator, which re-derives each plan and writes
   `evaluation.md` and `usage_report.md`
-- `code/tests/` - 57 tests
+- `code/tests/` - the suite, run with `python3 -m unittest discover -s code/tests`.
+  With `dataset/` supplied that is 78 tests: 77 pass and 1 skips. In a plain clone of
+  this repository, where `dataset/` is not present, the same command runs 22 and
+  skips 56 with a clear message. The 22 that run need no client data: 19 of them build
+  a small synthetic dataset in a temporary directory and check the rules on it.
 
 ## Which path to use
 
@@ -60,7 +64,7 @@ allocation; its demonstrated value is reading terms and explaining the row.
     python3 code/agent_main.py --provider none                        # explanation-only, no key
     python3 code/agent_first.py --sample --provider scripted          # agent-first, offline
     python3 code/agent_first.py --provider scripted --out out.csv     # full batch, offline
-    LLM_API_KEY=... python3 code/agent_first.py --cases case_59 --provider gemini --out out.csv
+    LLM_API_KEY=... python3 code/agent_first.py --cases <case id> --provider gemini --out out.csv
     python3 code/evaluation/main.py out.csv
 
 The dataset is not included; put it at `dataset/`.

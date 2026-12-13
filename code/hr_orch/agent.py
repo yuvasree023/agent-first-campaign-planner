@@ -542,6 +542,11 @@ _AD_RE = re.compile(r"\bad_\d+\b")
 _SCOPE_RE = re.compile(r"\bscope_\d+\b")
 # The same ids written loosely ("ad 76", "scope 126") must not read as numbers.
 _LOOSE_ID_RE = re.compile(r"\b(?:ad|scope)[ _]?\d+\b", re.I)
+_COUNT_LIMIT = 50
+_COMPARE_RE = re.compile(r"\b(versus|vs\.?|than|lift|difference|more|less|higher|lower|"
+                          r"beats?|instead of|compared|cheaper|dearer|above the|below the)\b", re.I)
+_REMAINS_RE = re.compile(r"\b(?:leaves?|leaving|remains?|remaining|left|unallocated|unused|"
+                         r"unspent)\b[^.$!?]{0,24}\$\s?([0-9][0-9,]*(?:\.[0-9]+)?)", re.I)
 _FAIL_WORDS = ("fail", "breach", "miss", "outside", "over the limit", "exceed", "too high", "too low")
 _PASS_WORDS = ("pass", "meets", "meet the", "inside", "within", "under the limit", "clears", "clear the")
 
@@ -560,16 +565,43 @@ def validate_notes(result, facts):
     candidates = facts.get("candidates") or {}
     allowed_numbers = facts.get("numbers") or set()
 
-    scanned = _LOOSE_ID_RE.sub(" ", text)
-    for token in _NUMBER_RE.findall(scanned):
-        cleaned = token.replace("$", "").replace(",", "").replace("%", "")
-        try:
-            value = float(cleaned)
-        except ValueError:
-            continue
-        decimals = len(cleaned.split(".")[1]) if "." in cleaned else 0
-        if not _number_allowed(value, allowed_numbers, decimals):
-            problems.append("%s is not a number from the computed evidence" % token)
+    # A figure the note states as a difference of two known figures is only
+    # allowed when the sentence actually makes a comparison; otherwise any two
+    # numbers in the row could be subtracted into an invented amount.
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        scanned = _LOOSE_ID_RE.sub(" ", sentence)
+        comparative = bool(_COMPARE_RE.search(sentence))
+        for token in _NUMBER_RE.findall(scanned):
+            cleaned = token.replace("$", "").replace(",", "").replace("%", "")
+            try:
+                value = float(cleaned)
+            except ValueError:
+                continue
+            decimals = len(cleaned.split(".")[1]) if "." in cleaned else 0
+            if not token.strip().startswith("$") and 0 <= value <= _COUNT_LIMIT:
+                # A bare small integer is a count ("3 placements"), not money. The
+                # amounts are what has to come from the evidence.
+                continue
+            if not _number_allowed(value, allowed_numbers, decimals,
+                                   allow_difference=comparative):
+                problems.append("%s is not a number from the computed evidence" % token)
+
+    # "leaves $10 remaining" is a claim about the row's own unallocated amount.
+    unallocated = facts.get("unallocated")
+    if unallocated is not None:
+        for sentence in re.split(r"(?<=[.!?])\s+", text):
+            # One claim per sentence: the figure the cue governs.
+            match = _REMAINS_RE.search(sentence)
+            if not match:
+                continue
+            try:
+                value = float(match.group(1).replace(",", ""))
+            except ValueError:
+                continue
+            if abs(value - float(unallocated)) > 0.011:
+                problems.append(
+                    "the note says $%s remains, but the row leaves %.2f unallocated"
+                    % (match.group(1), float(unallocated)))
 
     for ad_id in set(_AD_RE.findall(text)):
         if ad_id not in facts.get("ad_ids", set()):
@@ -628,7 +660,7 @@ def _says_pending(sentence, ad_id, window=45):
     return False
 
 
-def _number_allowed(value, allowed, decimals=None):
+def _number_allowed(value, allowed, decimals=None, allow_difference=True):
     """A note may round a figure, or state a difference between two figures.
 
     ``decimals`` is how many decimal places the note used, so a rounded figure
@@ -640,6 +672,8 @@ def _number_allowed(value, allowed, decimals=None):
     for candidate in allowed:
         if _close(value, candidate, decimals):
             return True
+    if not allow_difference:
+        return False
     ordered = sorted(allowed)
     for index, first in enumerate(ordered):
         for second in ordered[index + 1:]:

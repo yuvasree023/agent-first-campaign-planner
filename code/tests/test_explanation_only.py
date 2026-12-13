@@ -16,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CODE = os.path.dirname(HERE)
 ROOT = os.path.dirname(CODE)
 sys.path.insert(0, CODE)
+from support import needs_dataset, require_dataset  # noqa: E402
 
 import agent_main                                                   # noqa: E402
 from hr_orch import allocate                                        # noqa: E402
@@ -48,10 +49,12 @@ class StubModel:
                                       "justification": self.note, "risk": ""}))
 
 
+@needs_dataset
 class ExplanationOnlyTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(os.path.join(ROOT, "dataset"))
         cls.case = next(c for c in sample_cases() if c["case_id"] == "case_01")
         candidates = allocate.build_candidates(cls.dataset, cls.case, cls.case["as_of"])

@@ -15,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CODE = os.path.dirname(HERE)
 ROOT = os.path.dirname(CODE)
 sys.path.insert(0, CODE)
+from support import find_case, needs_dataset, require_dataset  # noqa: E402
 
 from evaluation.main import check_case                              # noqa: E402
 from evaluation.rationale_check import check_row                    # noqa: E402
@@ -31,15 +32,18 @@ def sample_cases():
 
 
 def main_rows():
-    with open(os.path.join(ROOT, "samples_out.csv"), newline="", encoding="utf-8") as fh:
-        return {r["case_id"]: r for r in csv.DictReader(fh)}
+    """Rows built in process, so a fresh clone needs no generated CSV."""
+    from support import plan_row
+    return {case["case_id"]: plan_row(case) for case in sample_cases()}
 
 
+@needs_dataset
 class UnusedBudgetTest(unittest.TestCase):
     """$1 on one ad with money left over is not a plan."""
 
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.case = next(c for c in sample_cases() if c["case_id"] == "case_01")
         cls.row = dict(main_rows()["case_01"])
@@ -90,11 +94,13 @@ class UnusedBudgetTest(unittest.TestCase):
                         "a real id about another ad is not a reason for this one")
 
 
+@needs_dataset
 class LimitCitationTest(unittest.TestCase):
     """A limit id only excuses a choice when that limit is what binds."""
 
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.cases = sample_cases()
 
@@ -130,11 +136,13 @@ class LimitCitationTest(unittest.TestCase):
         self.assertIn("cite the source", out["rejected"][0]["reason"])
 
 
+@needs_dataset
 class BindingLimitTest(unittest.TestCase):
     """The limit has to explain the choice, not just be named."""
 
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.case = next(c for c in sample_cases() if c["case_id"] == "case_01")
 
@@ -166,11 +174,13 @@ class BindingLimitTest(unittest.TestCase):
                         "the default must be judged, not crash")
 
 
+@needs_dataset
 class CappedOutAndBlockedTest(unittest.TestCase):
     """Positive controls: holding is legal when nothing can take the money."""
 
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.cases = {c["case_id"]: c for c in sample_cases()}
         cls.rows = main_rows()
@@ -249,37 +259,82 @@ class EmptyRowContradictionTest(unittest.TestCase):
         self.assertTrue(any("names only" in p for p in problems))
 
 
+@needs_dataset
 class AgentRationaleTest(unittest.TestCase):
     """The agent's own sentence is used only when it covers the whole plan."""
 
+    @classmethod
+    def setUpClass(cls):
+        require_dataset(cls)
+        cls.dataset = Dataset(DATASET)
+        cls.case = find_case("case_01")
+
     def test_partial_sentence_falls_back_to_the_rows_wording(self):
         from agent_first import _rationale_for
-        dataset = Dataset(DATASET)
-        case = next(c for c in sample_cases() if c["case_id"] == "case_01")
-        candidates = allocate.build_candidates(dataset, case, case["as_of"])
+        candidates = allocate.build_candidates(self.dataset, self.case, self.case["as_of"])
         allocations = [{"ad_variant_id": "ad_12", "scope": {"scope_id": "scope_110"},
                         "allocation_usd": 55.0},
                        {"ad_variant_id": "ad_13", "scope": {"scope_id": "scope_29"},
                         "allocation_usd": 110.0}]
         sentence = "Funds ad_12 with $55.00 because it is cheaper per outcome."
-        out = _rationale_for(case, candidates, allocations, 15.0, None, [], sentence)
+        out = _rationale_for(self.case, candidates, allocations, 15.0, None, [], sentence)
         self.assertNotEqual(out, sentence)
         self.assertIn("ad_13", out)
 
     def test_complete_sentence_is_kept(self):
         from agent_first import _rationale_for
-        dataset = Dataset(DATASET)
-        case = next(c for c in sample_cases() if c["case_id"] == "case_01")
-        candidates = allocate.build_candidates(dataset, case, case["as_of"])
+        candidates = allocate.build_candidates(self.dataset, self.case, self.case["as_of"])
         allocations = [{"ad_variant_id": "ad_12", "scope": {"scope_id": "scope_110"},
                         "allocation_usd": 55.0},
                        {"ad_variant_id": "ad_13", "scope": {"scope_id": "scope_29"},
                         "allocation_usd": 110.0}]
         sentence = ("Funds ad_13 with $110.00 and ad_12 with $55.00; both clear the "
                     "protected limit at the cutoff, leaving $15.00 unspent.")
-        out = _rationale_for(case, candidates, allocations, 15.0, None, [], sentence)
+        out = _rationale_for(self.case, candidates, allocations, 15.0, None, [], sentence)
         self.assertEqual(out, sentence)
 
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+@needs_dataset
+class NetValueTermTest(unittest.TestCase):
+    """A net_value row has to report the projection its own term implies.
+
+    On this request the booking is chosen on a contribution per order that an
+    ad-limit row states. Before the fix the metric row was computed as if that
+    contribution were zero, so the row showed a large negative net value while
+    the allocation and the rationale were chosen on the term. The synthetic
+    version of this shape is in test_public_fixture.py, which runs without the
+    supplied data.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        require_dataset(cls)
+        cls.dataset = Dataset(DATASET)
+        from support import find_case
+        cls.case = find_case("case_59", os.path.join(DATASET, "marketing_requests.csv"))
+        from support import plan_row
+        cls.row = plan_row(cls.case)
+
+    def test_the_current_row_reports_the_projection(self):
+        problems = check_case(self.dataset, self.case, self.row)
+        self.assertFalse([p for p in problems if "contribution term" in p], problems)
+        primary = json.loads(self.row["decision_metrics_json"])[0]["primary"]
+        self.assertEqual(primary["value"], 46.65)
+        self.assertEqual(primary["basis"], "projected at the reservation price")
+        self.assertEqual(primary["term"]["limit_id"], "ad-limit_737")
+        self.assertEqual(primary["projected_outcomes"], 21)
+
+    def test_a_row_that_treats_the_contribution_as_zero_is_flagged(self):
+        row = dict(self.row)
+        metrics = json.loads(row["decision_metrics_json"])
+        for entry in metrics:
+            if entry["primary"]["value"] == 46.65:
+                entry["primary"]["value"] = -1112.2
+        row["decision_metrics_json"] = json.dumps(metrics)
+        problems = check_case(self.dataset, self.case, row)
+        self.assertTrue(any("contribution term" in p for p in problems),
+                        "the evaluator must catch a net value that ignores the term")

@@ -40,7 +40,8 @@ class Candidate:
 
     __slots__ = ("ad_id", "scope_id", "scope", "deliveries", "spend", "outcomes",
                  "outcome_report_ids", "primary_value", "primary_status", "primary_unit",
-                 "secondary", "ad_limit", "rank_value", "unit_value")
+                 "secondary", "ad_limit", "rank_value", "unit_value", "term",
+                 "projected_outcomes", "historical_net", "primary_basis")
 
     def __init__(self, ad_id, scope_id, scope, deliveries, spend, outcomes,
                  outcome_report_ids, primary_value, primary_status, primary_unit,
@@ -59,6 +60,10 @@ class Candidate:
         self.ad_limit = ad_limit
         self.unit_value = unit_value
         self.rank_value = None
+        self.term = None                 # the verified contribution term, when one applies
+        self.projected_outcomes = None    # whole outcomes the reservation price projects
+        self.historical_net = None        # net value on the observed spend, not the price
+        self.primary_basis = None         # "observed" or "projected at the reservation price"
 
     @property
     def fundable(self):
@@ -128,7 +133,7 @@ def build_candidates(dataset, case, as_of):
             # e.g. a zero count behind a cost per outcome.
             status = metrics.UNAVAILABLE
 
-        out.append(Candidate(
+        cand = Candidate(
             ad_id=ad_id,
             scope_id=scope_id,
             scope=dataset.scope_by_id[scope_id],
@@ -142,7 +147,30 @@ def build_candidates(dataset, case, as_of):
             secondary=secondary,
             ad_limit=dataset.ad_limit_cap(ad_id, scope_id, as_of),
             unit_value=unit_value,
-        ))
+        )
+        # A signed contribution term is the number the decision actually uses, so
+        # the metric has to use it too. The projected figure is what the
+        # reservation price implies; the historical figure is what the observed
+        # spend already produced. They are different numbers and both are kept.
+        term = terms.terms_for_candidate(cand)
+        if objective == "net_value" and term is not None:
+            contribution = float(term["contribution_per_order"])
+            price = _to_float(case.get("budget_usd")) or 0.0
+            net, projected = terms.net_for(cand, contribution, price, incentive_cost)
+            cand.term = term
+            cand.projected_outcomes = projected
+            cand.primary_value = net
+            cand.primary_unit = "USD"
+            cand.primary_basis = "projected at the reservation price"
+            if outcomes is not None:
+                cand.historical_net = round(
+                    float(outcomes) * (contribution - (incentive_cost or 0.0)) - spend, 2)
+            if status == metrics.CONFIRMED and net is None:
+                status = metrics.UNAVAILABLE
+                cand.primary_status = status
+        elif objective == "net_value" and value is not None:
+            cand.primary_basis = "observed spend and outcomes"
+        out.append(cand)
     _rank(out, objective)
     return out
 

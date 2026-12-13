@@ -44,6 +44,27 @@ def decision_metrics(candidates, objective):
         }
         if entry["qualifying_outcomes"] is None:
             del entry["qualifying_outcomes"]
+        # When a signed contribution term drove the decision, the row says which
+        # number is which: the projected figure at the reservation price, and the
+        # historical figure on the observed spend.
+        if getattr(cand, "primary_basis", None):
+            entry["primary"]["basis"] = cand.primary_basis
+        term = getattr(cand, "term", None)
+        if term is not None:
+            entry["primary"]["term"] = {
+                "contribution_per_order": term["contribution_per_order"],
+                "limit_id": term["limit_id"],
+                "effective_on": term["effective_on"],
+            }
+            if cand.projected_outcomes is not None:
+                entry["primary"]["projected_outcomes"] = cand.projected_outcomes
+        if getattr(cand, "historical_net", None) is not None:
+            entry["historical"] = {
+                "spend_usd": cand.spend,
+                "qualifying_outcomes": cand.outcomes,
+                "net_value": cand.historical_net,
+                "basis": "observed spend and outcomes",
+            }
         entries.append(entry)
     return entries
 
@@ -509,6 +530,11 @@ def _objective_phrase(objective, cand):
     if objective == "cost_per_outcome":
         return "$%s per qualifying outcome" % _fmt(cand.primary_value)
     if objective == "net_value":
+        if getattr(cand, "primary_basis", None) == "projected at the reservation price":
+            return ("$%s of projected net contribution at the reservation price "
+                    "(%s projected orders, contribution term %s)"
+                    % (_fmt(cand.primary_value), _fmt(cand.projected_outcomes or 0),
+                       (cand.term or {}).get("limit_id") or "unstated"))
         per_dollar = (cand.primary_value / cand.spend) if cand.spend else 0.0
         return "$%s of net contribution, $%s per dollar of spend" % (
             _fmt(cand.primary_value), "%.2f" % per_dollar)

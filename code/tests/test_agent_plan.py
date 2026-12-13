@@ -13,6 +13,9 @@ import os
 import sys
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from support import needs_dataset, require_dataset  # noqa: E402
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CODE = os.path.dirname(HERE)
 ROOT = os.path.dirname(CODE)
@@ -33,11 +36,13 @@ def sample_cases():
         return list(csv.DictReader(fh))
 
 
+@needs_dataset
 class ScriptedChoiceTest(unittest.TestCase):
     """The scripted model makes a real choice; the loop must keep it."""
 
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.cases = sample_cases()
 
@@ -69,11 +74,13 @@ class ScriptedChoiceTest(unittest.TestCase):
                         "the plan call carries the reason for the split")
 
 
+@needs_dataset
 class ValidatorTest(unittest.TestCase):
     """Illegal splits are refused with a reason, not silently trimmed."""
 
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.case = sample_cases()[1]
         cls.tools = PlanTools(cls.dataset, cls.case)
@@ -165,11 +172,13 @@ class ValidatorTest(unittest.TestCase):
         self.assertTrue(out["rejected"], "an unfundable amount must be refused with a reason")
 
 
+@needs_dataset
 class FallbackTest(unittest.TestCase):
     """A plan the model never committed, or a mismatched one, is not trusted."""
 
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.case = sample_cases()[1]
 

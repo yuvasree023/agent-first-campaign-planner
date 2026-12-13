@@ -2,8 +2,8 @@
 
 These cover the three defects an external review found in the delivered build:
 
-* contribution terms stated in an ad limit's reason were ignored, so case_59
-  funded the worse booking;
+* contribution terms stated in an ad limit's reason were ignored, so a booking
+  was funded on a term its own metric row then treated as zero;
 * net_value requests could fund a booking that shows a negative net value;
 * the evaluator passed all 500 rows anyway.
 """
@@ -13,6 +13,9 @@ import json
 import os
 import sys
 import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from support import needs_dataset, require_dataset  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CODE = os.path.dirname(HERE)
@@ -33,9 +36,11 @@ def requests():
         return {row["case_id"]: row for row in csv.DictReader(fh)}
 
 
+@needs_dataset
 class ContributionTermTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.cases = requests()
 
@@ -67,9 +72,11 @@ class ContributionTermTest(unittest.TestCase):
         self.assertEqual(unallocated, float(case["budget_usd"]))
 
 
+@needs_dataset
 class NegativeNetGuardTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.cases = requests()
 
@@ -92,9 +99,11 @@ class NegativeNetGuardTest(unittest.TestCase):
         self.assertEqual(offenders, [])
 
 
+@needs_dataset
 class EvaluatorCatchesItTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         cls.dataset = Dataset(DATASET)
         cls.cases = requests()
 
@@ -135,11 +144,13 @@ if __name__ == "__main__":
     unittest.main(verbosity=2)
 
 
+@needs_dataset
 class CheckedExtractionTest(unittest.TestCase):
     """The model may read freely; only terms it states and code verifies are used."""
 
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         from hr_orch.agent_plan import PlanTools
         cls.dataset = Dataset(DATASET)
         cls.cases = requests()
@@ -185,11 +196,13 @@ class CheckedExtractionTest(unittest.TestCase):
         self.assertIn("does not contain", bad["rejected"][0]["reason"])
 
 
+@needs_dataset
 class ReservationObjectiveGuardTest(unittest.TestCase):
     """The objective guard must reject the worse booking and accept the better one."""
 
     @classmethod
     def setUpClass(cls):
+        require_dataset(cls)
         from hr_orch.agent_plan import PlanTools
         cls.dataset = Dataset(DATASET)
         cls.case = requests()["case_59"]
